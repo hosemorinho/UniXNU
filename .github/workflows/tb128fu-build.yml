@@ -133,10 +133,6 @@ jobs:
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/tb128fu_fetch_gpu_sources.py
-      - name: Fetch the GPU user space Rust crates
-        run: |
-          set -euo pipefail
-          TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/fetch-gpu-userspace-crates.sh
       - name: Build Turnip (Mesa freedreno, Darwin kernel backend)
         run: |
           set -euo pipefail
