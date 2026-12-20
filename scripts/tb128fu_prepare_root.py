@@ -49,6 +49,9 @@ finally:
     subprocess.run(['hdiutil', 'detach', whole], check=False)
 if not (ROOT / 'build/verified-root-systemos/verification.json').is_file():
     subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-systemos-policy.py')], cwd=ROOT, check=True)
+_libsa_exports = ROOT / 'build/xnu/ios-obj/EXPORT_HDRS/libsa'
+if not _libsa_exports.is_dir():
+    _libsa_exports.mkdir(parents=True, exist_ok=True)
 trust = ROOT / 'build/original-static-system-trust/original-static-system.bundle'
 if not trust.is_file():
     trust.parent.mkdir(parents=True, exist_ok=True)
