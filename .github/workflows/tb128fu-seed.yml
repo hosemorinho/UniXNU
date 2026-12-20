@@ -1,0 +1,112 @@
+name: TB128FU data seed
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UNIXNU_IPSW: https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
+  DATA_GIB: "8"
+
+jobs:
+  seed:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Fetch the packed-ramdisk helper
+        run: git submodule update --init --depth 1 drivers/DarwinBoot
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Check out the device repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xVanTuring/UniXNU-tb128fu
+          path: device
+          submodules: false
+          persist-credentials: false
+      - name: Install OpenSSL 3
+        run: brew install openssl@3 >/dev/null 2>&1 || true
+      - name: Select the device configuration
+        run: ./unixnu defconfig tb128fu_defconfig -D device
+      - name: Fetch and mount the OS root image
+        id: os
+        run: |
+          set -euo pipefail
+          image=$(./unixnu ipsw fetch OS 2>/dev/null | tail -n 1)
+          echo "image=$image"
+          [ -f "$image" ] || { echo "::error::OS image not found: $image"; exit 1; }
+          plist="$RUNNER_TEMP/attach.plist"
+          hdiutil attach -nobrowse -readonly -plist "$image" > "$plist"
+          mount=$(python3 - "$plist" <<'PY'
+          import os, plistlib, sys
+          for entity in plistlib.load(open(sys.argv[1], 'rb'))['system-entities']:
+              point = entity.get('mount-point')
+              if point and os.path.isfile(os.path.join(point, 'sbin/launchd')) and os.path.isdir(os.path.join(point, 'private/var')):
+                  print(point); break
+          PY
+          )
+          [ -n "$mount" ] || { echo "::error::no mounted OS volume with sbin/launchd and private/var"; exit 1; }
+          echo "mount=$mount" >> "$GITHUB_OUTPUT"
+          ls -l "$mount/sbin/launchd"
+      - name: Make the Data seed
+        id: seed
+        env:
+          OS_MOUNT: ${{ steps.os.outputs.mount }}
+        run: |
+          set -euo pipefail
+          seed="$RUNNER_TEMP/data.dbr"
+          python3 scripts/make-data-seed.py "$OS_MOUNT" "$seed" --gib "$DATA_GIB" --build 21H461 --skip-setup
+          python3 - "$seed" <<'PY'
+          import json, os, hashlib, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.runtime import seed_uuid
+          seed = Path(sys.argv[1])
+          uuid = seed_uuid(Path('.'), seed)
+          report = {
+              'data_volume_uuid': uuid,
+              'bytes': seed.stat().st_size,
+              'sha256': hashlib.sha256(seed.read_bytes()).hexdigest(),
+              'gib': int(os.environ['DATA_GIB']),
+              'build': '21H461',
+              'skip_setup': True,
+          }
+          Path(os.environ['RUNNER_TEMP'] + '/seed-report.json').write_text(json.dumps(report, indent=2) + '\n')
+          print('DATA_UUID=' + uuid)
+          print('SEED_SHA256=' + report['sha256'])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('uuid=' + uuid + '\n')
+              out.write('sha256=' + report['sha256'] + '\n')
+          PY
+          cp "$seed" "$RUNNER_TEMP/seed-copy.dbr" 2>/dev/null || true
+          hdiutil detach "$OS_MOUNT" -force 2>/dev/null || true
+      - name: Encrypt the seed for the owner
+        env:
+          ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::artifact key secret is missing"; exit 1; }
+          seed="$RUNNER_TEMP/data.dbr"
+          openssl_="$(brew --prefix openssl@3)/bin/openssl"
+          [ -x "$openssl_" ] || openssl_=/usr/bin/openssl
+          "$openssl_" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$seed" -out "$RUNNER_TEMP/data.dbr.enc" -pass env:ARTIFACT_KEY
+          shasum -a 256 "$seed" | awk '{print $1"  data.dbr"}' > "$RUNNER_TEMP/data.dbr.sha256"
+          ls -l "$RUNNER_TEMP/data.dbr.enc" "$RUNNER_TEMP/seed-report.json"
+      - name: Upload the encrypted seed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tb128fu-data-seed-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/data.dbr.enc
+            ${{ runner.temp }}/data.dbr.sha256
+            ${{ runner.temp }}/seed-report.json
+          if-no-files-found: error
+          retention-days: 7
