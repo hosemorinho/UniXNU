@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Prepare the TB128FU owner-root inputs on macOS: host keys, OS/SystemOS policies, Data seed, trust bundle, pins."""
+import argparse, hashlib, importlib.util, json, os, plistlib, re, shutil, subprocess, sys, uuid
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--device', type=Path, required=True)
+parser.add_argument('--ipsw-cache', type=Path, required=True)
+parser.add_argument('--seed-out', type=Path, required=True)
+parser.add_argument('--openssl-prefix', type=Path)
+args = parser.parse_args()
+
+ROOT = Path(__file__).resolve().parents[1]
+volumes = ROOT / '.cache/firmware/target-volumes'
+volumes.mkdir(parents=True, exist_ok=True)
+ipsw_cache = args.ipsw_cache.resolve()
+for name in ('044-76040-038.dmg', '044-76034-038.dmg'):
+    src, dst = ipsw_cache / name, volumes / name
+    if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+        shutil.copyfile(src, dst)
+openssl_prefix = args.openssl_prefix
+if openssl_prefix is None:
+    openssl_prefix = Path(subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip())
+host = ROOT / 'build/verified-root-host'
+if not (host / 'keys/owner.pem').is_file():
+    subprocess.run([sys.executable, str(ROOT / 'kits/VerifiedRoot/tests/check.py'), '--output', str(host),
+                    '--openssl-prefix', str(openssl_prefix)], cwd=ROOT, check=True)
+mount = volumes / 'os-mount'
+mount.mkdir(parents=True, exist_ok=True)
+dmg = volumes / '044-76040-038.dmg'
+attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify',
+                                                   '-noautofsck', '-mountpoint', str(mount), '-plist', str(dmg)]))
+whole = next(e['dev-entry'] for e in attached['system-entities'] if e.get('content-hint') == 'GUID_partition_scheme')
+try:
+    if not (ROOT / 'build/verified-root-os/verification.json').is_file():
+        subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-os-policy.py')], cwd=ROOT, check=True)
+    seed = args.seed_out
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.unlink(missing_ok=True)
+    subprocess.run([sys.executable, str(ROOT / 'scripts/make-data-seed.py'), str(mount), str(seed),
+                    '--gib', '8', '--build', '21H461', '--skip-setup'], cwd=ROOT, check=True)
+finally:
+    subprocess.run(['hdiutil', 'detach', whole], check=False)
+if not (ROOT / 'build/verified-root-systemos/verification.json').is_file():
+    subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-systemos-policy.py')], cwd=ROOT, check=True)
+trust = ROOT / 'build/original-static-system-trust/original-static-system.bundle'
+if not trust.is_file():
+    trust.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, str(ROOT / 'scripts/bundle-ipsw-trust.py'), str(trust),
+                    str(ipsw_cache / '044-76040-038.dmg.trustcache'),
+                    str(ipsw_cache / '044-76034-038.dmg.trustcache')], cwd=ROOT, check=True)
+digest = hashlib.sha256(trust.read_bytes()).hexdigest()
+if digest != '7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7':
+    raise SystemExit(f'trust bundle hash {digest} differs from board pin')
+anchor = hashlib.sha256((ROOT / 'build/verified-root-os/trusted-key.bin').read_bytes()).hexdigest()
+spec = importlib.util.spec_from_file_location('packed_ramdisk', ROOT / 'drivers/DarwinBoot/Test/packed_ramdisk.py')
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+_, extents = mod.regions(seed.read_bytes())
+ids = set()
+for _, data in extents:
+    for at in range(0, len(data), 4096):
+        block = data[at:at + 4096]
+        if block[32:36] == b'APSB':
+            ids.add(str(uuid.UUID(bytes=bytes(block[240:256]))).upper())
+if len(ids) != 1:
+    raise SystemExit(f'expected one Data volume UUID, got {sorted(ids)}')
+seed_uuid = ids.pop()
+dev = args.device.resolve()
+old_anchor = '70a5ea346d2d779a7ef43eb4ed8b17f54488e160d8c2a6d6420969664e3ae798'
+board = dev / 'board.toml'
+text = board.read_text()
+if old_anchor not in text:
+    raise SystemExit('old owner anchor pin not found in board.toml')
+board.write_text(text.replace(old_anchor, anchor))
+cfg = dev / 'configs/tb128fu_defconfig'
+text = cfg.read_text()
+text, count = re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+                      f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{seed_uuid}"', text, flags=re.M)
+if count != 1:
+    raise SystemExit('CONFIG_XNU_OWNER_DATA_VOLUME_UUID not found exactly once')
+cfg.write_text(text)
+chk = dev / 'scripts/check-boot-inputs.py'
+text = chk.read_text().replace(old_anchor, anchor)
+text, count = re.subn(r"^DATA_UUID = '.*'$", f"DATA_UUID = '{seed_uuid}'", text, flags=re.M)
+if count != 1:
+    raise SystemExit('DATA_UUID not found exactly once')
+chk.write_text(text)
+report = {'volume_uuid': seed_uuid, 'data_volume_uuid': seed_uuid, 'bytes': seed.stat().st_size,
+          'sha256': hashlib.sha256(seed.read_bytes()).hexdigest(), 'gib': 8, 'build': '21H461',
+          'skip_setup': True, 'anchor_sha256': anchor}
+(seed.parent / 'seed.json').write_text(json.dumps(report, indent=2) + '\n')
+print(json.dumps({'seed_uuid': seed_uuid, 'anchor_sha256': anchor, 'seed': str(seed), 'trust': str(trust),
+                  'os_manifest': str(ROOT / 'build/verified-root-os/manifest.bin'),
+                  'systemos_manifest': str(ROOT / 'build/verified-root-systemos/manifest.bin')}, indent=2))

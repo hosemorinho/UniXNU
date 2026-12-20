@@ -1,0 +1,161 @@
+name: TB128FU boot image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UNIXNU_IPSW: https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  image:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Check out the device repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: xVanTuring/UniXNU-tb128fu
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - name: Check out the UEFI repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: xVanTuring/uefi-tb128fu
+          path: uefi-tb128fu
+          submodules: false
+          persist-credentials: false
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          dir=/Applications/Xcode_26.6.app
+          [ -d "$dir" ] || dir=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          [ -d "$dir" ] || { echo "::error::no Xcode 26"; exit 1; }
+          echo "DEVELOPER_DIR=$dir/Contents/Developer" >> "$GITHUB_ENV"
+          "$dir/Contents/Developer/usr/bin/xcodebuild" -version
+      - name: Install host tools
+        run: brew install llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3
+      - name: Select the device configuration
+        run: ./unixnu defconfig tb128fu_defconfig -D device
+      - name: Fetch sources and IPSW components
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu fetch -D device
+          ./unixnu ipsw fetch OS "Cryptex1,SystemOS"
+          ./unixnu ipsw fetch
+      - name: Assemble the build tree
+        run: ./unixnu tree -D device
+      - name: Prepare owner-root inputs, Data seed and trust bundle
+        run: |
+          set -euo pipefail
+          mkdir -p device/.cache/firmware/target-volumes
+          cp out/ipsw/21H461/044-76040-038.dmg out/ipsw/21H461/044-76034-038.dmg device/.cache/firmware/target-volumes/
+          cd out/tb128fu/tree
+          python3 scripts/tb128fu_prepare_root.py \
+            --device "$GITHUB_WORKSPACE/device" \
+            --ipsw-cache "$GITHUB_WORKSPACE/out/ipsw/21H461" \
+            --seed-out build/owner-data/data.dbr \
+            --openssl-prefix "$(brew --prefix openssl@3)"
+      - name: Re-select the configuration with the new Data UUID
+        run: ./unixnu defconfig tb128fu_defconfig -D device
+      - name: Build the kernel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu build kernel -D device
+          ls -l out/tb128fu/kernel/kernel.macho
+      - name: Build the payload
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "$UNIXNU_UNIQUE_CHIP_ID" ] || { echo "::error::missing chip id secret"; exit 1; }
+          ./unixnu build payload -D device --uefi "$GITHUB_WORKSPACE/uefi-tb128fu" \
+            --data-ramdisk "$GITHUB_WORKSPACE/out/tb128fu/tree/build/owner-data/data.dbr" \
+            --trust-cache "$GITHUB_WORKSPACE/out/tb128fu/tree/build/original-static-system-trust/original-static-system.bundle" \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
+          cat out/tb128fu/payload/payload.json
+      - name: Build the firmware
+        run: |
+          set -euo pipefail
+          export UNIXNU_UEFI="$GITHUB_WORKSPACE/uefi-tb128fu"
+          ./unixnu build firmware -D device --uefi "$UNIXNU_UEFI" --target DEBUG
+      - name: Build the boot image
+        run: |
+          set -euo pipefail
+          ./unixnu bootimg -D device --uefi "$GITHUB_WORKSPACE/uefi-tb128fu" --target DEBUG \
+            --dtb "$GITHUB_WORKSPACE/uefi-tb128fu/Resources/DTBs/tb128fu.dtb"
+          ls -l out/tb128fu/boot/boot.img
+      - name: Collect outputs
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bundle"
+          mkdir -p "$out"
+          cp out/tb128fu/boot/boot.img out/tb128fu/boot/boot.json "$out/"
+          cp out/tb128fu/payload/payload.img out/tb128fu/payload/payload.json "$out/"
+          cp out/tb128fu/kernel/kernel.macho "$out/"
+          cp out/tb128fu/tree/build/owner-data/data.dbr out/tb128fu/tree/build/owner-data/seed.json "$out/"
+          cp out/tb128fu/tree/build/original-static-system-trust/original-static-system.bundle "$out/trust.bundle"
+          cp out/tb128fu/tree/build/verified-root-os/trusted-key.bin "$out/trusted-key.bin"
+          cp out/tb128fu/tree/build/verified-root-os/manifest.bin "$out/os-manifest.bin"
+          cp out/tb128fu/tree/build/verified-root-systemos/manifest.bin "$out/systemos-manifest.bin"
+          cp out/tb128fu/tree/build/verified-root-os/verification.json out/tb128fu/tree/build/verified-root-systemos/verification.json "$out/" 2>/dev/null || true
+          cp out/tb128fu/tree/build/verified-root-host/keys/owner.pem out/tb128fu/tree/build/verified-root-host/keys/owner-public.pem "$out/" 2>/dev/null || true
+          cp device/board.toml device/configs/tb128fu_defconfig device/scripts/check-boot-inputs.py "$out/"
+          cp "$RUNNER_TEMP/../../../../out/tb128fu/tree/build/owner-data/seed.json" "$out/" 2>/dev/null || true
+          cat > "$out/RESULT.json" <<'EOF'
+          {"built": "TB128FU", "note": "see trusted-key.bin and seed.json for anchor and Data UUID"}
+          EOF
+          (cd "$out" && find . -type f -printf '%P\n' | sort | while read -r f; do sha256sum "$f"; done > SHA256SUMS.txt)
+          ls -l "$out"
+          tar -czf "$RUNNER_TEMP/tb128fu-bundle.tar.gz" -C "$out" .
+      - name: Encrypt the bundle
+        env:
+          ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::artifact key secret is missing"; exit 1; }
+          openssl_="$(brew --prefix openssl@3)/bin/openssl"
+          [ -x "$openssl_" ] || openssl_=/usr/bin/openssl
+          "$openssl_" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/tb128fu-bundle.tar.gz" \
+            -out "$RUNNER_TEMP/tb128fu-bundle.enc" -pass env:ARTIFACT_KEY
+          ls -l "$RUNNER_TEMP/tb128fu-bundle.enc"
+      - name: Upload the encrypted bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tb128fu-bundle-${{ github.run_number }}
+          path: ${{ runner.temp }}/tb128fu-bundle.enc
+          if-no-files-found: error
+          retention-days: 7
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          find out/tb128fu -path '*/logs/*.log' -size -20M -exec cp {} "$RUNNER_TEMP/logs/" \; 2>/dev/null || true
+          find out/tb128fu -name '*.log' -maxdepth 4 -size -20M -exec cp {} "$RUNNER_TEMP/logs/" \; 2>/dev/null || true
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tb128fu-logs-${{ github.run_number }}
+          path: ${{ runner.temp }}/logs/*
+          if-no-files-found: warn
+          retention-days: 7
