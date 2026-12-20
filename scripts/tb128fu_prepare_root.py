@@ -8,6 +8,8 @@ parser.add_argument('--device', type=Path, required=True)
 parser.add_argument('--ipsw-cache', type=Path, required=True)
 parser.add_argument('--seed-out', type=Path, required=True)
 parser.add_argument('--openssl-prefix', type=Path)
+parser.add_argument('--reuse-seed', action='store_true',
+                    help='keep an existing --seed-out installation seed instead of generating a new APFS UUID')
 args = parser.parse_args()
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +30,7 @@ openssl_prefix = args.openssl_prefix
 if openssl_prefix is None:
     openssl_prefix = Path(subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip())
 host = ROOT / 'build/verified-root-host'
-if not (host / 'keys/owner.pem').is_file():
+if not (host / 'keys/owner.pem').is_file() or not (host / 'verified-root.dylib').is_file():
     subprocess.run([sys.executable, str(ROOT / 'kits/VerifiedRoot/tests/check.py'), '--output', str(host),
                     '--openssl-prefix', str(openssl_prefix)], cwd=ROOT, check=True)
 mount = volumes / 'os-mount'
@@ -42,9 +44,12 @@ try:
         subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-os-policy.py')], cwd=ROOT, check=True)
     seed = args.seed_out
     seed.parent.mkdir(parents=True, exist_ok=True)
-    seed.unlink(missing_ok=True)
-    subprocess.run([sys.executable, str(ROOT / 'scripts/make-data-seed.py'), str(mount), str(seed),
-                    '--gib', '8', '--build', '21H461', '--skip-setup'], cwd=ROOT, check=True)
+    if args.reuse_seed and seed.is_file():
+        print(f'keeping the existing Data seed {seed} (the APFS installation/UUID and the tablet userdata stay valid)')
+    else:
+        seed.unlink(missing_ok=True)
+        subprocess.run([sys.executable, str(ROOT / 'scripts/make-data-seed.py'), str(mount), str(seed),
+                        '--gib', '8', '--build', '21H461', '--skip-setup'], cwd=ROOT, check=True)
 finally:
     subprocess.run(['hdiutil', 'detach', whole], check=False)
 if not (ROOT / 'build/verified-root-systemos/verification.json').is_file():

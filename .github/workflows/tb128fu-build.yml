@@ -47,9 +47,10 @@ jobs:
           [ -d "$dir" ] || dir=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
           [ -d "$dir" ] || { echo "::error::no Xcode 26"; exit 1; }
           echo "DEVELOPER_DIR=$dir/Contents/Developer" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$dir/Contents/Developer/usr/bin/xcodebuild" -version
       - name: Install host tools
-        run: brew install llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3
+        run: brew install llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3 glslang shaderc vulkan-headers spirv-tools uv
       - name: Restore the encrypted device firmware
         env:
           ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
@@ -76,6 +77,19 @@ jobs:
           ./unixnu ipsw fetch
       - name: Assemble the build tree
         run: ./unixnu tree -D device
+      - name: Restore the owner key and Data seed
+        env:
+          ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::artifact key secret is missing"; exit 1; }
+          openssl_="$(brew --prefix openssl@3)/bin/openssl"
+          [ -x "$openssl_" ] || openssl_=/usr/bin/openssl
+          "$openssl_" enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in .github/inputs/tb128fu-owner-state.tar.gz.enc \
+            -out "$RUNNER_TEMP/tb128fu-owner-state.tar.gz" -pass env:ARTIFACT_KEY
+          tar -xzf "$RUNNER_TEMP/tb128fu-owner-state.tar.gz" -C "$GITHUB_WORKSPACE/out/tb128fu/tree"
+          ls -l out/tb128fu/tree/build/verified-root-host/keys/owner.pem out/tb128fu/tree/build/owner-data/data.dbr
       - name: Build the bootstrap prelink candidate
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -97,6 +111,7 @@ jobs:
             --device "$GITHUB_WORKSPACE/device" \
             --ipsw-cache "$GITHUB_WORKSPACE/out/ipsw/21H461" \
             --seed-out build/owner-data/data.dbr \
+            --reuse-seed \
             --openssl-prefix "$(brew --prefix openssl@3)"
       - name: Re-select the configuration with the new Data UUID
         run: ./unixnu defconfig tb128fu_defconfig -D device
@@ -107,6 +122,30 @@ jobs:
           set -euo pipefail
           ./unixnu build kernel -D device
           ls -l out/tb128fu/kernel/kernel.macho
+      - name: Install the GPU user space build tools
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "::error::rustup is required"; exit 1; }
+          TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/setup-gpu-userspace-tools.sh
+      - name: Fetch the GPU user space sources
+        run: |
+          set -euo pipefail
+          cd out/tb128fu/tree
+          python3 scripts/tb128fu_fetch_gpu_sources.py
+      - name: Build Turnip (Mesa freedreno, Darwin kernel backend)
+        run: |
+          set -euo pipefail
+          cd out/tb128fu/tree
+          python3 scripts/build-turnip-darwin.py --target ios
+      - name: Build the Metal plugin and the GPU addon
+        run: |
+          set -euo pipefail
+          cd out/tb128fu/tree
+          python3 scripts/build-adreno-metal-plugin.py --no-replay
+          mkdir -p build/gpu-addon
+          python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences build/gpu-addon/ngpu.addon
+          cat build/adreno-metal-plugin/trust.json
       - name: Build the payload
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -116,6 +155,7 @@ jobs:
           ./unixnu build payload -D device --uefi "$GITHUB_WORKSPACE/uefi-tb128fu" \
             --data-ramdisk "$GITHUB_WORKSPACE/out/tb128fu/tree/build/owner-data/data.dbr" \
             --trust-cache "$GITHUB_WORKSPACE/out/tb128fu/tree/build/original-static-system-trust/original-static-system.bundle" \
+            --gpu-addon "$GITHUB_WORKSPACE/out/tb128fu/tree/build/gpu-addon/ngpu.addon" \
             --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
           cat out/tb128fu/payload/payload.json
       - name: Build the firmware
@@ -144,6 +184,8 @@ jobs:
           cp out/tb128fu/tree/build/verified-root-systemos/manifest.bin "$out/systemos-manifest.bin"
           cp out/tb128fu/tree/build/verified-root-os/verification.json out/tb128fu/tree/build/verified-root-systemos/verification.json "$out/" 2>/dev/null || true
           cp out/tb128fu/tree/build/verified-root-host/keys/owner.pem out/tb128fu/tree/build/verified-root-host/keys/owner-public.pem "$out/" 2>/dev/null || true
+          cp out/tb128fu/tree/build/gpu-addon/ngpu.addon "$out/gpu-addon.bin"
+          cp out/tb128fu/tree/build/adreno-metal-plugin/trust.json "$out/gpu-trust.json"
           cp device/board.toml device/configs/tb128fu_defconfig device/scripts/check-boot-inputs.py "$out/"
           cat > "$out/RESULT.json" <<'EOF'
           {"built": "TB128FU", "note": "see trusted-key.bin and seed.json for anchor and Data UUID"}
@@ -176,6 +218,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/logs"
           find out/tb128fu -path '*/logs/*.log' -size -20M -exec cp {} "$RUNNER_TEMP/logs/" \; 2>/dev/null || true
           find out/tb128fu -name '*.log' -maxdepth 4 -size -20M -exec cp {} "$RUNNER_TEMP/logs/" \; 2>/dev/null || true
+          cp out/tb128fu/tree/.cache/mesa-tu-ios-build.log out/tb128fu/tree/.cache/mesa-tu-ios-configure.log \
+             out/tb128fu/tree/build/adreno-metal-bridge/build-ios.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

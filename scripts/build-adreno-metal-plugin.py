@@ -12,6 +12,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import argparse
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--no-replay', action='store_true',
+                    help='skip the host-simulated Turnip replay header (not needed by the published plugin)')
+args = parser.parse_args()
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/adreno-metal-plugin'
 bundle = OUT / 'NativeAdrenoMetal.bundle'
@@ -27,7 +34,8 @@ if not TURNIP.is_file():
     raise SystemExit('Build Turnip first: python3 scripts/build-turnip-darwin.py --target ios')
 subprocess.run(['python3', ROOT / 'scripts/gen-turnip-smoke-shaders.py'], check=True)
 # Turnip's first submission, recorded on the host, for the plugin's prefix replay (build/turnip-smoke/TurnipReplay.h).
-subprocess.run(['python3', ROOT / 'scripts/gen-turnip-replay.py'], check=True)
+if not args.no_replay:
+    subprocess.run(['python3', ROOT / 'scripts/gen-turnip-replay.py'], check=True)
 subprocess.run(['python3', ROOT / 'scripts/build-adreno-metal-bridge.py', '--target', 'ios'], check=True)
 BRIDGE = ROOT / 'build/adreno-metal-bridge/ios/libadreno_metal_bridge.a'
 pm4 = OUT / 'AdrenoPM4.o'
