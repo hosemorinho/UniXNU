@@ -11,6 +11,12 @@ parser.add_argument('--openssl-prefix', type=Path)
 args = parser.parse_args()
 
 ROOT = Path(__file__).resolve().parents[1]
+# The recorded IOBlockStorageDevice ABI of the pinned iPad7,1 17.7.11 kernelcache; the block-driver
+# bindings scripts read build/storage-abi/interface-audit.json and the qualification is image-wide.
+audit_path = ROOT / 'build/storage-abi/interface-audit.json'
+audit_path.parent.mkdir(parents=True, exist_ok=True)
+if not audit_path.is_file():
+    shutil.copyfile(ROOT / 'scripts/data/tb128fu-storage-interface-audit.json', audit_path)
 volumes = ROOT / '.cache/firmware/target-volumes'
 volumes.mkdir(parents=True, exist_ok=True)
 ipsw_cache = args.ipsw_cache.resolve()
