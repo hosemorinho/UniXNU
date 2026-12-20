@@ -32,7 +32,8 @@ def fetch(name, url, commit, dest):
 
 
 def main():
-    mesa = json.loads((ROOT / 'scripts/data/adreno-compiler-inputs.json').read_text())['mesa']
+    pins = json.loads((ROOT / 'scripts/data/adreno-compiler-inputs.json').read_text())
+    mesa = pins['mesa']
     mesa_dir = ROOT / '.cache/mesa-work'
     if not (mesa_dir / '.git').is_dir():
         # The Chromium mirror of the freedesktop tree is faster and usually reachable when gitlab.freedesktop.org is not.
@@ -49,12 +50,12 @@ def main():
             sys.exit('Mesa: no source mirror worked')
     else:
         fetch('Mesa', mesa.get('mirror') or mesa['repository'], mesa['commit'], mesa_dir)
-    for patch in mesa['patches']:
+    for patch in pins['patches']:
         subprocess.run(['git', '-C', str(mesa_dir), 'apply', str(ROOT / patch)], check=True)
-    print(f'Mesa: applied {len(mesa["patches"])} recorded patches')
+    print(f'Mesa: applied {len(pins["patches"])} recorded patches')
     sys.path.insert(0, str(ROOT / 'scripts'))
     from mesa_patch_identity import validate_recorded_patches
-    validate_recorded_patches(ROOT, mesa_dir, mesa)
+    validate_recorded_patches(ROOT, mesa_dir, pins)
 
     translator = json.loads((ROOT / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
     translator_dir = ROOT / '.cache/gpu-reference/metal2vulkan'
