@@ -2,6 +2,12 @@ name: TB128FU boot image
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label (macos-26 has Xcode 26.6; macos-15 has Xcode 26.3)'
+        required: false
+        default: 'macos-26'
+        type: string
 
 permissions:
   contents: read
@@ -15,7 +21,7 @@ env:
 
 jobs:
   image:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     steps:
       - name: Check out UniXNU
