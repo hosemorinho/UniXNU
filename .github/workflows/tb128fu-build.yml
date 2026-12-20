@@ -133,6 +133,10 @@ jobs:
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/tb128fu_fetch_gpu_sources.py
+      - name: Fetch the GPU user space Rust crates
+        run: |
+          set -euo pipefail
+          TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/fetch-gpu-userspace-crates.sh
       - name: Build Turnip (Mesa freedreno, Darwin kernel backend)
         run: |
           set -euo pipefail
@@ -143,6 +147,7 @@ jobs:
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/build-adreno-metal-plugin.py --no-replay
+          python3 scripts/make-owner-trust-bundle.py
           mkdir -p build/gpu-addon
           python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences build/gpu-addon/ngpu.addon
           cat build/adreno-metal-plugin/trust.json
@@ -154,7 +159,7 @@ jobs:
           [ -n "$UNIXNU_UNIQUE_CHIP_ID" ] || { echo "::error::missing chip id secret"; exit 1; }
           ./unixnu build payload -D device --uefi "$GITHUB_WORKSPACE/uefi-tb128fu" \
             --data-ramdisk "$GITHUB_WORKSPACE/out/tb128fu/tree/build/owner-data/data.dbr" \
-            --trust-cache "$GITHUB_WORKSPACE/out/tb128fu/tree/build/original-static-system-trust/original-static-system.bundle" \
+            --owner-trust-cache "$GITHUB_WORKSPACE/out/tb128fu/tree/build/adreno-metal-plugin/owner-trust.bundle" \
             --gpu-addon "$GITHUB_WORKSPACE/out/tb128fu/tree/build/gpu-addon/ngpu.addon" \
             --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
           cat out/tb128fu/payload/payload.json
@@ -186,6 +191,8 @@ jobs:
           cp out/tb128fu/tree/build/verified-root-host/keys/owner.pem out/tb128fu/tree/build/verified-root-host/keys/owner-public.pem "$out/" 2>/dev/null || true
           cp out/tb128fu/tree/build/gpu-addon/ngpu.addon "$out/gpu-addon.bin"
           cp out/tb128fu/tree/build/adreno-metal-plugin/trust.json "$out/gpu-trust.json"
+          cp out/tb128fu/tree/build/adreno-metal-plugin/owner-trust.bundle "$out/owner-trust.bundle"
+          cp out/tb128fu/tree/build/adreno-metal-plugin/owner-trust.json "$out/owner-trust.json"
           cp device/board.toml device/configs/tb128fu_defconfig device/scripts/check-boot-inputs.py "$out/"
           cat > "$out/RESULT.json" <<'EOF'
           {"built": "TB128FU", "note": "see trusted-key.bin and seed.json for anchor and Data UUID"}
