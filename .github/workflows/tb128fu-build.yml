@@ -28,7 +28,7 @@ jobs:
       - name: Check out the device repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: xVanTuring/UniXNU-tb128fu
+          repository: hosemorinho/UniXNU-tb128fu
           path: device
           submodules: recursive
           persist-credentials: false
@@ -49,6 +49,20 @@ jobs:
           "$dir/Contents/Developer/usr/bin/xcodebuild" -version
       - name: Install host tools
         run: brew install llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3
+      - name: Restore the encrypted device firmware
+        env:
+          ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::artifact key secret is missing"; exit 1; }
+          openssl_="$(brew --prefix openssl@3)/bin/openssl"
+          [ -x "$openssl_" ] || openssl_=/usr/bin/openssl
+          "$openssl_" enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in .github/inputs/tb128fu-firmware.tar.gz.enc \
+            -out "$RUNNER_TEMP/tb128fu-firmware.tar.gz" -pass env:ARTIFACT_KEY
+          tar -xzf "$RUNNER_TEMP/tb128fu-firmware.tar.gz" -C "$GITHUB_WORKSPACE/device"
+          ls -l device/.cache/firmware/touch/Himax_firmware.bin \
+                device/.cache/firmware/gpu/a610_zap.elf device/.cache/firmware/gpu/a630_sqe.fw
       - name: Select the device configuration
         run: ./unixnu defconfig tb128fu_defconfig -D device
       - name: Fetch sources and IPSW components
@@ -61,6 +75,17 @@ jobs:
           ./unixnu ipsw fetch
       - name: Assemble the build tree
         run: ./unixnu tree -D device
+      - name: Build the bootstrap prelink candidate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig bootstrap_defconfig -D device
+          ./unixnu build kernel -D device
+          mkdir -p out/qemu/tree/build/xnu-prelink
+          cp out/tb128fu/kernel/kernel.macho out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.macho
+          cp out/tb128fu/kernel/kernel.json out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.json
+          ls -l out/qemu/tree/build/xnu-prelink
       - name: Prepare owner-root inputs, Data seed and trust bundle
         run: |
           set -euo pipefail
