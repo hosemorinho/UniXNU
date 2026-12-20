@@ -119,11 +119,10 @@ jobs:
           cp out/tb128fu/tree/build/verified-root-os/verification.json out/tb128fu/tree/build/verified-root-systemos/verification.json "$out/" 2>/dev/null || true
           cp out/tb128fu/tree/build/verified-root-host/keys/owner.pem out/tb128fu/tree/build/verified-root-host/keys/owner-public.pem "$out/" 2>/dev/null || true
           cp device/board.toml device/configs/tb128fu_defconfig device/scripts/check-boot-inputs.py "$out/"
-          cp "$RUNNER_TEMP/../../../../out/tb128fu/tree/build/owner-data/seed.json" "$out/" 2>/dev/null || true
           cat > "$out/RESULT.json" <<'EOF'
           {"built": "TB128FU", "note": "see trusted-key.bin and seed.json for anchor and Data UUID"}
           EOF
-          (cd "$out" && find . -type f -printf '%P\n' | sort | while read -r f; do sha256sum "$f"; done > SHA256SUMS.txt)
+          (cd "$out" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done > SHA256SUMS.txt)
           ls -l "$out"
           tar -czf "$RUNNER_TEMP/tb128fu-bundle.tar.gz" -C "$out" .
       - name: Encrypt the bundle
