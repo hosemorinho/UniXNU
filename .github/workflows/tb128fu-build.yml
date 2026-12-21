@@ -84,7 +84,7 @@ jobs:
           path: |
             out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.macho
             out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.json
-          key: tb128fu-${{ inputs.cache_version }}-bootstrap-${{ hashFiles('patches/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'device/configs/bootstrap_defconfig', 'kits/XnuPrelink/**') }}
+          key: tb128fu-${{ inputs.cache_version }}-bootstrap-${{ hashFiles('patches/xnu/**', 'patches/libpthread/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'device/configs/bootstrap_defconfig', 'kits/XnuPrelink/**') }}
       - name: Cache XNU incremental build objects
         id: cache-xnuobj
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -98,19 +98,24 @@ jobs:
             !out/tb128fu/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.*
             !out/tb128fu/tree/build/xnu/ios-sym
             !out/tb128fu/tree/build/xnu/ios-dst
-          key: tb128fu-${{ inputs.cache_version }}-xnuobj-${{ hashFiles('patches/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'device/configs/tb128fu_defconfig') }}
-      - name: Cache Turnip and Adreno Metal plugin
-        id: cache-gpu
+          key: tb128fu-${{ inputs.cache_version }}-xnuobj-${{ hashFiles('patches/xnu/**', 'patches/libpthread/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'device/configs/tb128fu_defconfig') }}
+          restore-keys: |
+            tb128fu-${{ inputs.cache_version }}-xnuobj-
+      - name: Cache Turnip (Mesa freedreno)
+        id: cache-turnip
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            out/tb128fu/tree/build/adreno-metal-plugin/NativeAdrenoMetal.bundle
-            out/tb128fu/tree/build/adreno-metal-plugin/adrenoprobed
-            out/tb128fu/tree/build/adreno-metal-plugin/org.blu-sharky.adrenoprobed.plist
-            out/tb128fu/tree/build/adreno-metal-plugin/com.apple.iomfb_fdr_loader.plist
-            out/tb128fu/tree/build/adreno-metal-plugin/com.apple.bluetoothd.plist
-            out/tb128fu/tree/build/adreno-metal-plugin/trust.json
-          key: tb128fu-${{ inputs.cache_version }}-gpu-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-turnip-darwin.py', 'scripts/build-adreno-metal-plugin.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/gen-turnip-smoke-shaders.py', 'scripts/data/adreno-compiler-inputs.json', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/**', 'device/drivers/AdrenoMetal/**', 'drivers/Adreno740/**', 'kits/AdrenoPM4/**', 'patches/mesa/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
+            out/tb128fu/tree/build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+            out/tb128fu/tree/.cache/mesa-work/include
+          key: tb128fu-${{ inputs.cache_version }}-turnip-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-turnip-darwin.py', 'scripts/data/adreno-compiler-inputs.json', 'patches/mesa/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
+      - name: Cache Rust metal2vulkan bridge
+        id: cache-metal-bridge
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/tb128fu/tree/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a
+          key: tb128fu-${{ inputs.cache_version }}-bridge-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/bridge/**', 'device/drivers/AdrenoMetal/bridge/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
       - name: Cache UEFI firmware volume
         id: cache-uefi
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -132,7 +137,8 @@ jobs:
           echo "rootprep=${{ steps.cache-rootprep.outputs.cache-hit }}"
           echo "bootstrap=${{ steps.cache-bootstrap.outputs.cache-hit }}"
           echo "xnuobj=${{ steps.cache-xnuobj.outputs.cache-hit }}"
-          echo "gpu=${{ steps.cache-gpu.outputs.cache-hit }}"
+          echo "turnip=${{ steps.cache-turnip.outputs.cache-hit }}"
+          echo "bridge=${{ steps.cache-metal-bridge.outputs.cache-hit }}"
           echo "uefi=${{ steps.cache-uefi.outputs.cache-hit }}"
           echo "os_assets=${{ steps.cache-os-assets.outputs.cache-hit }}"
 
@@ -148,9 +154,9 @@ jobs:
       - name: Install host tools
         run: |
           set -euo pipefail
-          pkgs=(llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3)
-          if [ "${{ steps.cache-gpu.outputs.cache-hit }}" != "true" ]; then
-            pkgs+=(glslang shaderc vulkan-headers spirv-tools uv)
+          pkgs=(llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3 shaderc)
+          if [ "${{ steps.cache-turnip.outputs.cache-hit }}" != "true" ] || [ "${{ steps.cache-metal-bridge.outputs.cache-hit }}" != "true" ]; then
+            pkgs+=(glslang vulkan-headers spirv-tools uv)
           fi
           brew install "${pkgs[@]}"
       - name: Restore the encrypted device firmware
@@ -280,30 +286,33 @@ jobs:
           ./unixnu build kernel -D device
           ls -l out/tb128fu/kernel/kernel.macho
       - name: Install the GPU user space build tools
-        if: steps.cache-gpu.outputs.cache-hit != 'true'
+        if: steps.cache-turnip.outputs.cache-hit != 'true' || steps.cache-metal-bridge.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v rustup >/dev/null || { echo "::error::rustup is required"; exit 1; }
           TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/setup-gpu-userspace-tools.sh
       - name: Fetch the GPU user space sources
-        if: steps.cache-gpu.outputs.cache-hit != 'true'
+        if: steps.cache-turnip.outputs.cache-hit != 'true' || steps.cache-metal-bridge.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/tb128fu_fetch_gpu_sources.py
       - name: Build Turnip (Mesa freedreno, Darwin kernel backend)
-        if: steps.cache-gpu.outputs.cache-hit != 'true'
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/build-turnip-darwin.py --target ios
       - name: Build the Metal plugin
-        if: steps.cache-gpu.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
-          python3 scripts/build-adreno-metal-plugin.py --no-replay
+          extra=""
+          if [ "${{ steps.cache-metal-bridge.outputs.cache-hit }}" == "true" ]; then
+            extra="--skip-bridge"
+          fi
+          python3 scripts/build-adreno-metal-plugin.py --no-replay $extra
       - name: Build Audio HAL, owner trust bundle and GPU addon
         run: |
           set -euo pipefail

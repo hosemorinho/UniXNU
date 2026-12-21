@@ -17,6 +17,8 @@ import argparse
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--no-replay', action='store_true',
                     help='skip the host-simulated Turnip replay header (not needed by the published plugin)')
+parser.add_argument('--skip-bridge', action='store_true',
+                    help='reuse existing build/adreno-metal-bridge/ios/libadreno_metal_bridge.a without rebuilding Cargo')
 args = parser.parse_args()
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,8 +38,9 @@ subprocess.run(['python3', ROOT / 'scripts/gen-turnip-smoke-shaders.py'], check=
 # Turnip's first submission, recorded on the host, for the plugin's prefix replay (build/turnip-smoke/TurnipReplay.h).
 if not args.no_replay:
     subprocess.run(['python3', ROOT / 'scripts/gen-turnip-replay.py'], check=True)
-subprocess.run(['python3', ROOT / 'scripts/build-adreno-metal-bridge.py', '--target', 'ios'], check=True)
 BRIDGE = ROOT / 'build/adreno-metal-bridge/ios/libadreno_metal_bridge.a'
+if not (args.skip_bridge and BRIDGE.is_file()):
+    subprocess.run(['python3', ROOT / 'scripts/build-adreno-metal-bridge.py', '--target', 'ios'], check=True)
 pm4 = OUT / 'AdrenoPM4.o'
 subprocess.run([*base, '-std=c11', '-c', ROOT / 'kits/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True)
 exe = bundle / 'NativeAdrenoMetal'
@@ -47,8 +50,9 @@ PRIME_LIST = ROOT / 'build/prime-list.txt'
 prime_section = [f'-Wl,-sectcreate,__DATA,__primelist,{PRIME_LIST}'] if PRIME_LIST.is_file() else []
 # Stage NativeAdrenoMetalPlugin.mm with targeted multi-app fixes for TB128FU (Adreno 610, iPadOS 17):
 #   1) Keep audio/media daemons (mediaserverd, audiomxd) off the GPU so audio routing stays rock-solid and frees a GPU slot.
-#   2) Apply NativeMetalWithhold (apple-families) only in backboardd so apps/SpringBoard/Widgets retain MTLGPUFamilyApple2
-#      for CoreImage/RenderBox instead of falling back to unimplemented OpenGL ES.
+#   2) Apply NativeMetalWithhold ("apple-families") to EVERY process so apps/SpringBoard/Widgets never claim Apple1 or
+#      Apple3..Apple9 features unsupported on Adreno 610, while enabling NMB_APPLE2_CLIENTS so CoreImage keeps Apple2 in
+#      apps, iconservicesagent, SpringBoard, WidgetRenderer_Default, MobileSafari, and PosterBoard (never backboardd).
 #   3) Default TU_DEBUG fallback to "nocb,noconform,sysmem" so strict App Extensions (e.g. WidgetRenderer_Default) whose
 #      sandbox blocks reading NativeTurnipDebug still expose Vulkan 1.3 on Adreno 610 instead of failing Vulkan12 check.
 #   4) In clientDevice(), try <CACHE_DIR>/com.apple.metal/m2v first (sandbox-allowed on iPadOS 17) before <CACHE_DIR>/m2v
@@ -61,8 +65,12 @@ new_listed = ('    const char *self = getprogname();\n'
 if old_listed not in plugin_src:
     raise SystemExit('build-adreno-metal-plugin.py: listedClient anchor not found in NativeAdrenoMetalPlugin.mm')
 plugin_src = plugin_src.replace(old_listed, new_listed, 1)
-old_withhold = 'if (CFTypeRef withhold = copyProperty ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr)'
-new_withhold = 'if (CFTypeRef withhold = copyProperty && strcmp(getprogname(), "backboardd") == 0 ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr)'
+old_withhold = '    // NativeMetalWithhold: device capabilities the frontend withholds in every process ("programmable-blending"), as NMB_WITHHOLD.\n    if (CFTypeRef withhold = copyProperty ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr) {'
+new_withhold = (
+    '    // NativeMetalWithhold: device capabilities the frontend withholds in every process ("programmable-blending"), as NMB_WITHHOLD.\n'
+    '    setenv("NMB_APPLE2_CLIENTS", "Preferences,iconservicesagent,WidgetRenderer_Default,SpringBoard,MobileSafari,PosterBoard", 0);\n'
+    '    if (CFTypeRef withhold = copyProperty ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr) {'
+)
 if old_withhold not in plugin_src:
     raise SystemExit('build-adreno-metal-plugin.py: NativeMetalWithhold anchor not found in NativeAdrenoMetalPlugin.mm')
 plugin_src = plugin_src.replace(old_withhold, new_withhold, 1)
