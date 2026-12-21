@@ -27,10 +27,14 @@ if cryptex_trust.is_file():
     if struct.unpack_from('<I', module)[0] != 2 or len(module) != 24 + entries * 24:
         raise SystemExit('The App cryptex trust module is not a complete version-2 module')
     cryptex_hashes = [module[24 + 24 * entry:24 + 24 * entry + 20] for entry in range(entries)]
+extra_hashes = []
+for extra_trust in (ROOT / 'build/tb128fu-audio-hal/trust.json',):
+    if extra_trust.is_file():
+        extra_hashes.append(bytes.fromhex(json.loads(extra_trust.read_text())['cdhash']))
 # DarwinBoot's ValidTrustCaches (and the kernel's binary search) need the hashes of a module in strictly ascending order.
 hashes = sorted({bytes.fromhex(trust['cdhash']), bytes.fromhex(trust['daemon_cdhash']),
-                 bytes.fromhex(trust['turnip_cdhash']), *cryptex_hashes})
-if len(hashes) != 3 + len(set(cryptex_hashes)):
+                 bytes.fromhex(trust['turnip_cdhash']), *extra_hashes, *cryptex_hashes})
+if len(hashes) != 3 + len(set(extra_hashes)) + len(set(cryptex_hashes)):
     raise SystemExit('Duplicate CDHash')
 cdhash = hashes[0]
 identifier = uuid.uuid5(uuid.NAMESPACE_URL, 'org.blu-sharky.adreno-metal:' + ''.join(h.hex() for h in hashes))

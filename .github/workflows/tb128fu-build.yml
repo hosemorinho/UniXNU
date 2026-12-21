@@ -149,10 +149,11 @@ jobs:
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/build-adreno-metal-plugin.py --no-replay
+          python3 "$GITHUB_WORKSPACE/device/scripts/build-tb128fu-audio-hal.py" build/tb128fu-audio-hal
           python3 scripts/make-owner-trust-bundle.py
           mkdir -p build/gpu-addon
-          python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences build/gpu-addon/ngpu.addon
-          cat build/adreno-metal-plugin/trust.json
+          python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences --audio-hal build/tb128fu-audio-hal build/gpu-addon/ngpu.addon
+          cat build/adreno-metal-plugin/trust.json build/tb128fu-audio-hal/trust.json
       - name: Build the payload
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}

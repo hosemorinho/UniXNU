@@ -36,6 +36,13 @@ def main():
     publish = len(args) != len(sys.argv) - 1
     clients = None
     wallpaper = None
+    audio_hal = None
+    if '--audio-hal' in args:
+        at = args.index('--audio-hal')
+        audio_hal = Path(args[at + 1])
+        del args[at:at + 2]
+        if not audio_hal.is_dir():
+            sys.exit('--audio-hal takes a directory')
     if '--wallpaper' in args:
         at = args.index('--wallpaper')
         wallpaper = Path(args[at + 1])
@@ -80,6 +87,13 @@ def main():
     if wallpaper:
         for path in sorted(p for p in wallpaper.rglob('*') if p.is_file()):
             files.append(('wallpaper/' + path.relative_to(wallpaper).as_posix(), 0o644, path.read_bytes()))
+    if audio_hal:
+        for path in sorted(p for p in audio_hal.rglob('*') if p.is_file()):
+            rel = path.relative_to(audio_hal).as_posix()
+            if not rel.endswith('.driver/' + path.name) and '.driver/' not in rel:
+                continue
+            mode = 0o755 if path.name in ('Tb128fuAudio', 'ShengAudio') else 0o644
+            files.append(('audio/' + rel, mode, path.read_bytes()))
     body = b''
     for name, mode, data in files:
         encoded = name.encode() + b'\0'
