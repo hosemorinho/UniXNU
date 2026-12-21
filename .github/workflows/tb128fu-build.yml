@@ -115,7 +115,7 @@ jobs:
         with:
           path: |
             out/tb128fu/tree/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a
-          key: tb128fu-${{ inputs.cache_version }}-bridge-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/bridge/**', 'device/drivers/AdrenoMetal/bridge/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
+          key: tb128fu-${{ inputs.cache_version }}-bridge-fatlto-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/bridge/**', 'device/drivers/AdrenoMetal/bridge/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
       - name: Cache UEFI firmware volume
         id: cache-uefi
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -305,6 +305,8 @@ jobs:
           cd out/tb128fu/tree
           python3 scripts/build-turnip-darwin.py --target ios
       - name: Build the Metal plugin
+        env:
+          NMB_FAT_LTO: "1"
         run: |
           set -euo pipefail
           cd out/tb128fu/tree

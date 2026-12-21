@@ -117,16 +117,53 @@ plugin_mm.write_text(plugin_src)
 #      see real 2D texture/buffer limits instead of 0x0.
 #   3) Backport 16-byte IOSurface row alignment (UniXNU/AdrenoMetal@e0d8c3c9) and iOS 64-byte linear alignment clamp
 #      (UniXNU/AdrenoMetal@35f60e8b) so CoreImage/IconFoundation/QuartzCore stop rejecting 16/32/64B-aligned glyphs & textures.
-#   4) Run Turnip NIR/ir3 shader compilation and command-buffer commit on an 8 MiB stack worker thread whenever the caller
-#      is on a small (< 2 MiB) iOS GCD thread stack, eliminating SpringBoard/app SIGSEGV stack overflows.
+#   4) Run Turnip NIR/ir3 shader compilation and command-buffer commit on a single persistent 8 MiB stack worker thread
+#      (interactive QoS in backboardd/SpringBoard) whenever the caller is on a small (< 2 MiB) iOS GCD stack, eliminating
+#      both stack-overflow SIGSEGVs and per-commit pthread_create/mmap/pthread_join overhead.
 frontend_src = (ROOT / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm').read_text()
 old_rt_hdr = '#import <objc/runtime.h>'
-new_rt_hdr = '#import <objc/runtime.h>\n#import <objc/message.h>'
+new_rt_hdr = (
+    '#import <objc/runtime.h>\n'
+    '#import <objc/message.h>\n'
+    '#include <atomic>\n'
+    '#include <condition_variable>\n'
+    '#include <functional>\n'
+    '#include <sys/qos.h>'
+)
 if old_rt_hdr not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: objc/runtime.h anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_rt_hdr, new_rt_hdr, 1)
 old_device_global = 'static NmbDevice *gDevice;'
 large_stack_helper = '''static NmbDevice *gDevice;
+static pthread_t gLargeWorker;
+static std::once_flag gLargeWorkerOnce;
+static std::mutex gLargeCallMu;
+static std::mutex gLargeWorkerMu;
+static std::condition_variable gLargeWorkerCv;
+static std::function<void()> gLargeWorkerJob;
+static bool gLargeWorkerDone = false;
+static std::atomic<bool> gLargeWorkerStarted{false};
+static void *largeWorkerMain(void *) {
+ const char *prog = getprogname();
+ if (prog && (!strcmp(prog, "backboardd") || !strcmp(prog, "SpringBoard")))
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+ for (;;) {
+  std::function<void()> job;
+  {
+   std::unique_lock<std::mutex> lk(gLargeWorkerMu);
+   gLargeWorkerCv.wait(lk, [] { return (bool)gLargeWorkerJob; });
+   job = std::move(gLargeWorkerJob);
+   gLargeWorkerJob = nullptr;
+  }
+  job();
+  {
+   std::lock_guard<std::mutex> lk(gLargeWorkerMu);
+   gLargeWorkerDone = true;
+  }
+  gLargeWorkerCv.notify_all();
+ }
+ return nullptr;
+}
 template <typename R, typename F>
 static R runOnLargeStack(F &&fn, std::string *errOut = nullptr) {
  if (pthread_get_stacksize_np(pthread_self()) >= (2u << 20)) {
@@ -155,6 +192,48 @@ static R runOnLargeStack(F &&fn, std::string *errOut = nullptr) {
  R r = fn();
  if (errOut && !r) { const char *e = nmb_last_error(); if (e && *e) *errOut = e; }
  return r;
+}
+template <typename R, typename F>
+static R runCommitOnLargeStack(F &&fn, std::string *errOut = nullptr) {
+ const bool bigEnough = pthread_get_stacksize_np(pthread_self()) >= (2u << 20);
+ if (bigEnough || (gLargeWorkerStarted.load(std::memory_order_acquire) && pthread_equal(pthread_self(), gLargeWorker))) {
+  R r = fn();
+  if (errOut && !r) { const char *e = nmb_last_error(); if (e && *e) *errOut = e; }
+  return r;
+ }
+ std::call_once(gLargeWorkerOnce, [] {
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 8u << 20);
+  if (pthread_create(&gLargeWorker, &attr, largeWorkerMain, nullptr) == 0) {
+   pthread_detach(gLargeWorker);
+   gLargeWorkerStarted.store(true, std::memory_order_release);
+  }
+  pthread_attr_destroy(&attr);
+ });
+ if (!gLargeWorkerStarted.load(std::memory_order_acquire)) {
+  R r = fn();
+  if (errOut && !r) { const char *e = nmb_last_error(); if (e && *e) *errOut = e; }
+  return r;
+ }
+ std::lock_guard<std::mutex> callLk(gLargeCallMu);
+ R result{};
+ std::string err;
+ {
+  std::lock_guard<std::mutex> lk(gLargeWorkerMu);
+  gLargeWorkerDone = false;
+  gLargeWorkerJob = [&] {
+   result = fn();
+   if (!result) { const char *e = nmb_last_error(); if (e && *e) err = e; }
+  };
+ }
+ gLargeWorkerCv.notify_all();
+ {
+  std::unique_lock<std::mutex> lk(gLargeWorkerMu);
+  gLargeWorkerCv.wait(lk, [] { return gLargeWorkerDone; });
+ }
+ if (errOut && !err.empty()) *errOut = std::move(err);
+ return result;
 }'''
 if old_device_global not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: gDevice anchor not found in NativeBridgeMetalFrontend.mm')
@@ -205,7 +284,7 @@ new_commit_call = (
     '  std::string commitErr;\n'
     '  const bool submitted=nmb_command_buffer_on_completed(_handle,completed,context) &&\n'
     '     nmb_command_buffer_on_scheduled(_handle,scheduled,context) &&\n'
-    '     runOnLargeStack<bool>([&]{return nmb_command_buffer_commit(_handle);},&commitErr);\n'
+    '     runCommitOnLargeStack<bool>([&]{return nmb_command_buffer_commit(_handle);},&commitErr);\n'
     '  gTimeCommit.add(began);\n'
     '  if(submitted) {[self fireEarly];return;}\n'
     '  (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers\n'

@@ -49,6 +49,8 @@ def git_tree(*steps):
 
 
 # The tree after each prefix of the recorded patches; the source must be one of them.
+cw_path = SOURCE / 'crates/metal2vulkan/src/pipeline/color_writes.rs'
+subprocess.run(['git', '-C', str(SOURCE), 'checkout', '-q', '--', 'crates/metal2vulkan/src/pipeline/color_writes.rs'], check=False)
 states = [git_tree(*[['apply', '--cached', str(patch)] for patch in PATCHES[:count]]) for count in range(len(PATCHES) + 1)]
 current = git_tree(['add', '-A'])
 if current not in states:
@@ -57,6 +59,22 @@ for patch in PATCHES[states.index(current):]:
     subprocess.run(['git', '-C', str(SOURCE), 'apply', str(patch)], check=True)
 if git_tree(['add', '-A']) != states[-1]:
     raise SystemExit('Translator patch result differs from its exact recorded source')
+# Leave 8-bit UNORM/sRGB color-write conversion to Adreno 610 hardware instead of emitting ~50 software rounding
+# instructions per fragment shader (matching steelbrain/metal2vulkan@70068f7c; asteroids.md T61 showed exact 8-bit
+# rounding was ~95% of Core Animation's fragment shader instruction work).
+cw_src = cw_path.read_text()
+cw_old = (
+    'fn metal_color_writes(p: &DeviceProfile) -> bool {\n'
+    '    p.fields()\n'
+    '        .enabled\n'
+    '        .properties\n'
+    '        .contains(&VkProperty::MetalColorWrites)\n'
+    '}'
+)
+cw_new = 'fn metal_color_writes(_p: &DeviceProfile) -> bool {\n    true\n}'
+if cw_old not in cw_src:
+    raise SystemExit('build-adreno-metal-bridge.py: metal_color_writes anchor missing')
+cw_path.write_text(cw_src.replace(cw_old, cw_new, 1))
 out = ROOT / 'build/adreno-metal-bridge'
 out.mkdir(parents=True, exist_ok=True)
 llvm_as = next((p for p in ['/opt/homebrew/opt/llvm/bin/llvm-as', shutil.which('llvm-as') or ''] if p and Path(p).exists()), None)
@@ -88,7 +106,7 @@ if args.manifest_only:
 triple = 'aarch64-apple-ios' if args.target == 'ios' else 'aarch64-apple-darwin'
 # The translator source the runtime is built from (its pin and recorded patches), which keys the shader cache: shader priming keeps what it
 # finished while this stays the same (PrimeShaders.h).
-runtime_id = hashlib.sha256((PIN + '\n' + states[-1]).encode()).hexdigest()[:32]
+runtime_id = hashlib.sha256((PIN + '\n' + states[-1] + '\nnative-color-writes-v1').encode()).hexdigest()[:32]
 env = dict(os.environ, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), IPHONEOS_DEPLOYMENT_TARGET='17.0', MACOSX_DEPLOYMENT_TARGET='14.0')
 target_dir = ROOT / 'build/m2v-target'
 log = out / ('build-%s.log' % args.target)
