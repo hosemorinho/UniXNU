@@ -413,6 +413,18 @@ static void installAnswers(Class cls) {'''
 if old_install_ans not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: installAnswers anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_install_ans, fill_base_limits, 1)
+old_family_gate = (
+    ' if(cmd==family && ((withholdApple1 && arg==1001) || (withholdApple && arg>=1001 && arg<2000 && !(apple2Client && arg==1002))))value=0;'
+)
+new_family_gate = (
+    ' static const SEL sampleCount=sel_registerName("supportsTextureSampleCount:");\n'
+    ' if(cmd==sampleCount && arg>1)value=0;\n'
+    ' const bool allowApple2=apple2Client || (getprogname() && strcmp(getprogname(),"backboardd")!=0);\n'
+    ' if(cmd==family && ((withholdApple1 && arg==1001) || (withholdApple && arg>=1001 && arg<2000 && !(allowApple2 && arg==1002))))value=0;'
+)
+if old_family_gate not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: family gate anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_family_gate, new_family_gate, 1)
 old_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"]) {'
 new_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"] && ![what hasPrefix:@"native-metal: base limits"]) {'
 if old_first_prob not in frontend_src:
@@ -436,6 +448,7 @@ new_brief = (
     '  std::lock_guard<std::mutex> lock(gProblemLock);\n'
     '  const char *fp=strncmp(gFirstProblem,"native-metal: ",14)?gFirstProblem:gFirstProblem+14;\n'
     '  if(!strncmp(fp,"command buffer refused: ",24))fp+=24;\n'
+    '  if(!strncmp(fp,"renderCommandEncoder: render encoder: ",38))fp+=38;\n'
     '  if(fp[0]){int m=snprintf(out+n,size-(size_t)n," %.24s",fp);if(m>0)n+=m;}\n'
     ' }'
 )
