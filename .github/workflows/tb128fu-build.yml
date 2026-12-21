@@ -314,7 +314,8 @@ jobs:
               input='', text=True, capture_output=True
           ).returncode == 0
           if dev:
-              for p in Path('out/tb128fu/tree/build/xnu').rglob('*.cpo.json'):
+              count = 0
+              for p in Path('out/tb128fu/tree/build/xnu').rglob('*.json'):
                   t = p.read_text()
                   nt = sdk_pat.sub(r'\1.sdk', pat.sub(dev, t))
                   if drop_static_dtor_eq and '"-fc++-static-destructors=none"' in nt:
@@ -322,7 +323,8 @@ jobs:
                       nt = nt.replace('"-fc++-static-destructors=none"', rep)
                   if nt != t:
                       p.write_text(nt)
-                      print(f'Normalized DEVELOPER_DIR/SDK/flags -> {dev} in {p}')
+                      count += 1
+              print(f'Normalized DEVELOPER_DIR/SDK/flags -> {dev} in {count} json recipe(s)')
           PY
           ./unixnu build kernel -D device
           ls -l out/tb128fu/kernel/kernel.macho
