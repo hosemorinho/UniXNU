@@ -199,6 +199,14 @@ jobs:
           cp out/tb128fu/kernel/kernel.macho out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.macho
           cp out/tb128fu/kernel/kernel.json out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.json
           ls -l out/qemu/tree/build/xnu-prelink
+      - name: Seed board kernel reference from bootstrap cache
+        if: steps.cache-bootstrap.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p out/tb128fu/kernel
+          cp out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.macho out/tb128fu/kernel/kernel.macho
+          cp out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.json out/tb128fu/kernel/kernel.json
+          ls -l out/tb128fu/kernel
       - name: Prepare owner-root inputs, Data seed and trust bundle
         run: |
           set -euo pipefail
