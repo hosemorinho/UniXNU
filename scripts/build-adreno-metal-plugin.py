@@ -45,17 +45,32 @@ exe = bundle / 'NativeAdrenoMetal'
 # render server's sandbox may refuse to read the list file beside the bundle, and the plugin then primes from this copy (PrimeShaders.h).
 PRIME_LIST = ROOT / 'build/prime-list.txt'
 prime_section = [f'-Wl,-sectcreate,__DATA,__primelist,{PRIME_LIST}'] if PRIME_LIST.is_file() else []
-# Stage NativeAdrenoMetalPlugin.mm with two targeted multi-app fixes for iPadOS 17:
-#   1) Apply NativeMetalWithhold (apple-families) only in backboardd so apps/SpringBoard/Widgets retain MTLGPUFamilyApple2
+# Stage NativeAdrenoMetalPlugin.mm with targeted multi-app fixes for TB128FU (Adreno 610, iPadOS 17):
+#   1) Keep audio/media daemons (mediaserverd, audiomxd) off the GPU so audio routing stays rock-solid and frees a GPU slot.
+#   2) Apply NativeMetalWithhold (apple-families) only in backboardd so apps/SpringBoard/Widgets retain MTLGPUFamilyApple2
 #      for CoreImage/RenderBox instead of falling back to unimplemented OpenGL ES.
-#   2) In clientDevice(), try <CACHE_DIR>/com.apple.metal/m2v first (sandbox-allowed on iPadOS 17) before <CACHE_DIR>/m2v
+#   3) Default TU_DEBUG fallback to "nocb,noconform,sysmem" so strict App Extensions (e.g. WidgetRenderer_Default) whose
+#      sandbox blocks reading NativeTurnipDebug still expose Vulkan 1.3 on Adreno 610 instead of failing Vulkan12 check.
+#   4) In clientDevice(), try <CACHE_DIR>/com.apple.metal/m2v first (sandbox-allowed on iPadOS 17) before <CACHE_DIR>/m2v
 #      and <TEMP_DIR>/m2v, leaving backboardd's persistent cache path untouched.
 plugin_src = (ROOT / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm').read_text()
+old_listed = '    const char *self = getprogname();\n    for (char *save = nullptr, *name = strtok_r(text, " ,\\t\\r\\n", &save); name; name = strtok_r(nullptr, " ,\\t\\r\\n", &save)) {'
+new_listed = ('    const char *self = getprogname();\n'
+              '    if (!self || !strcmp(self, "mediaserverd") || !strcmp(self, "audiomxd")) return false;\n'
+              '    for (char *save = nullptr, *name = strtok_r(text, " ,\\t\\r\\n", &save); name; name = strtok_r(nullptr, " ,\\t\\r\\n", &save)) {')
+if old_listed not in plugin_src:
+    raise SystemExit('build-adreno-metal-plugin.py: listedClient anchor not found in NativeAdrenoMetalPlugin.mm')
+plugin_src = plugin_src.replace(old_listed, new_listed, 1)
 old_withhold = 'if (CFTypeRef withhold = copyProperty ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr)'
 new_withhold = 'if (CFTypeRef withhold = copyProperty && strcmp(getprogname(), "backboardd") == 0 ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr)'
 if old_withhold not in plugin_src:
     raise SystemExit('build-adreno-metal-plugin.py: NativeMetalWithhold anchor not found in NativeAdrenoMetalPlugin.mm')
 plugin_src = plugin_src.replace(old_withhold, new_withhold, 1)
+old_tudebug = '        applyBoardTurnipDebug(port);\n        setenv("TU_DEBUG", "nocb", 0);'
+new_tudebug = '        applyBoardTurnipDebug(port);\n        setenv("TU_DEBUG", "nocb,noconform,sysmem", 0);'
+if old_tudebug not in plugin_src:
+    raise SystemExit('build-adreno-metal-plugin.py: TU_DEBUG fallback anchor not found in NativeAdrenoMetalPlugin.mm')
+plugin_src = plugin_src.replace(old_tudebug, new_tudebug, 1)
 old_client_cache = (
     '    char candidates[2][512] = {};\n'
     '    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;\n'
@@ -86,10 +101,108 @@ if old_client_cache not in plugin_src:
 plugin_src = plugin_src.replace(old_client_cache, new_client_cache, 1)
 plugin_mm = OUT / 'NativeAdrenoMetalPlugin.mm'
 plugin_mm.write_text(plugin_src)
+
+# Stage NativeBridgeMetalFrontend.mm with two targeted fixes:
+#   1) Implement Apple SPI newFunctionWithName:constantValues:pipelineLibrary:error: (and completionHandler:) on NBLibrary
+#      so AVFoundation/CoreImage/media callers never throw NSInvalidArgumentException.
+#   2) Backport fillBaseLimits(id) from UniXNU/AdrenoMetal@25abe62b so frameworks reading _MTLDevice->_limits directly
+#      see real 2D texture/buffer limits instead of 0x0.
+frontend_src = (ROOT / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm').read_text()
+old_rt_hdr = '#import <objc/runtime.h>'
+new_rt_hdr = '#import <objc/runtime.h>\n#import <objc/message.h>'
+if old_rt_hdr not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: objc/runtime.h anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_rt_hdr, new_rt_hdr, 1)
+old_lib_fn = (
+    '- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {\n'
+    ' NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];\n'
+    ' handler(function,error);\n'
+    '}'
+)
+new_lib_fn = (
+    old_lib_fn + '\n'
+    '- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {\n'
+    ' (void)pipelineLibrary;\n'
+    ' return [self newFunctionWithName:name constantValues:values error:error];\n'
+    '}\n'
+    '- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {\n'
+    ' (void)pipelineLibrary;\n'
+    ' [self newFunctionWithName:name constantValues:values completionHandler:handler];\n'
+    '}'
+)
+if old_lib_fn not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: NBLibrary newFunctionWithName anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_lib_fn, new_lib_fn, 1)
+old_dev_decl = '@interface NBDeviceMethods : NSObject\n@end\n@implementation NBDeviceMethods'
+new_dev_decl = '@interface NBDeviceMethods : NSObject\n@end\nstatic void fillBaseLimits(id device);\n@implementation NBDeviceMethods'
+if old_dev_decl not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: NBDeviceMethods anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_dev_decl, new_dev_decl, 1)
+old_init_limits = '- (void)initLimits {}'
+new_init_limits = '- (void)initLimits {fillBaseLimits(self);}'
+if old_init_limits not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: initLimits anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_init_limits, new_init_limits, 1)
+old_install_ans = 'static void installAnswers(Class cls) {'
+fill_base_limits = '''static void fillBaseLimits(id device) {
+ Class base=objc_getClass("_MTLDevice");
+ SEL limitsSel=sel_registerName("limits");
+ if(!base || !device || ![device isKindOfClass:base] || !class_getInstanceMethod(base,limitsSel))return;
+ uint8_t *limits=((uint8_t *(*)(id,SEL))objc_msgSend)(device,limitsSel);
+ const ptrdiff_t at=limits-(uint8_t *)(__bridge void *)device;
+ const ptrdiff_t instance=(ptrdiff_t)class_getInstanceSize(base);
+ if(!limits || at<=0 || at>=instance)return;
+ ptrdiff_t end=instance;bool found=false;
+ unsigned count=0;Ivar *ivars=class_copyIvarList(base,&count);
+ for(unsigned i=0;i<count;i++) {
+  const ptrdiff_t offset=ivar_getOffset(ivars[i]);
+  if(offset==at)found=true;
+  else if(offset>at && offset<end)end=offset;
+ }
+ free(ivars);
+ if(!found || end-at<8)return;
+ const size_t size=(size_t)(end-at);
+ unsigned filled=0;
+ for(const auto &answer:gAnswers) {
+  const char *name=sel_getName(answer.first);
+  if(strncmp(name,"max",3) && strncmp(name,"min",3))continue;
+  Method own=class_getInstanceMethod(object_getClass(device),answer.first),original=class_getInstanceMethod(base,answer.first);
+  if(!own || !original || method_getTypeEncoding(own)[0]!='Q' || method_getNumberOfArguments(original)!=2)continue;
+  NSUInteger (*getter)(id,SEL)=(NSUInteger (*)(id,SEL))method_getImplementation(original);
+  for(size_t offset=0;offset+4<=size;offset+=4) {
+   uint32_t saved;memcpy(&saved,limits+offset,4);
+   const uint32_t marker=0x5a17c000u|(uint32_t)(offset&0xfff);
+   memcpy(limits+offset,&marker,4);
+   const NSUInteger seen=getter(device,answer.first);
+   memcpy(limits+offset,&saved,4);
+   if((uint32_t)seen!=marker || (seen>>32)!=0)continue;
+   bool wide=false;
+   if(offset+8<=size) {
+    uint32_t next,one=1;memcpy(&next,limits+offset+4,4);
+    memcpy(limits+offset,&marker,4);memcpy(limits+offset+4,&one,4);
+    wide=(getter(device,answer.first)>>32)==1;
+    memcpy(limits+offset,&saved,4);memcpy(limits+offset+4,&next,4);
+   }
+   const uint64_t value=answer.second;
+   if(wide)memcpy(limits+offset,&value,8);
+   else {const uint32_t narrow=value>UINT32_MAX?UINT32_MAX:(uint32_t)value;memcpy(limits+offset,&narrow,4);}
+   ++filled;
+   break;
+  }
+ }
+ NBLOG(@"native-metal: base limits: %u fields of %zu bytes filled from the device's answers",filled,size);
+}
+static void installAnswers(Class cls) {'''
+if old_install_ans not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: installAnswers anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_install_ans, fill_base_limits, 1)
+frontend_mm = OUT / 'NativeBridgeMetalFrontend.mm'
+frontend_mm.write_text(frontend_src)
+
 subprocess.run([*(['xcrun', 'clang++'] + base[2:]), '-std=c++17', '-fobjc-arc', '-Wno-deprecated-declarations', '-bundle',
                 '-I', ROOT / 'drivers/AdrenoMetal', '-I', ROOT / 'drivers/Adreno740', '-I', ROOT / 'kits/AdrenoPM4', '-I', VULKAN_INCLUDE, '-I', ROOT / 'build/turnip-smoke',
                 '-x', 'objective-c++', plugin_mm,
-                ROOT / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', '-x', 'none', pm4, BRIDGE,
+                frontend_mm, '-x', 'none', pm4, BRIDGE,
                 '-Wl,-dead_strip', *prime_section, '-lobjc', '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-o', exe],
                check=True)
 subprocess.run(['strip', '-x', exe], check=True)
