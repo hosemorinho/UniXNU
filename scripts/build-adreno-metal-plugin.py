@@ -427,14 +427,15 @@ old_brief = (
 )
 new_brief = (
     ' const uint64_t probs=gProblems.load();\n'
-    ' int n=snprintf(out,size,"t%llu p%llu/%llu/%llu v%llu/%llu c%llu/%llu l%llu/%llu f%llu/%llu e%llu",\n'
+    ' int n=snprintf(out,size,"t%llu p%llu/%llu/%llu c%llu/%llu l%llu/%llu f%llu/%llu e%llu",\n'
     '  gJournalBegan?(unsigned long long)((nowUs()-gJournalBegan)/1000000):0ULL,(unsigned long long)gTimePipeline.count.load(),\n'
-    '  ms(gTimePipeline.total.load()),ms(gTimePipeline.slowest.load()),(unsigned long long)work[0],ms(work[1]),(unsigned long long)work[7],\n'
+    '  ms(gTimePipeline.total.load()),ms(gTimePipeline.slowest.load()),(unsigned long long)work[7],\n'
     '  (unsigned long long)work[8],(unsigned long long)gTimeLibrary.count.load(),ms(gTimeLibrary.total.load()),\n'
     '  (unsigned long long)gTimeFunction.count.load(),ms(gTimeFunction.total.load()),(unsigned long long)probs);\n'
     ' if(probs && n>0 && (size_t)n+4<size){\n'
     '  std::lock_guard<std::mutex> lock(gProblemLock);\n'
-    '  if(gFirstProblem[0]){int m=snprintf(out+n,size-(size_t)n," %.18s",gFirstProblem);if(m>0)n+=m;}\n'
+    '  const char *fp=strncmp(gFirstProblem,"native-metal: ",14)?gFirstProblem:gFirstProblem+14;\n'
+    '  if(fp[0]){int m=snprintf(out+n,size-(size_t)n," %.24s",fp);if(m>0)n+=m;}\n'
     ' }'
 )
 if old_brief not in frontend_src:
