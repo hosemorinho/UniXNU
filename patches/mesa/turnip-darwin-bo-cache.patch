@@ -56,7 +56,7 @@ index b03c6ee..87e6f8d 100644
 +};
 +static struct dw_stat dw_method_stats[24];
 +struct dw_name_stat {
-+   const char *name;
++   char name[32];
 +   uint64_t count, bytes, ns;
 +};
 +static struct dw_name_stat dw_name_stats[12];
@@ -83,10 +83,10 @@ index b03c6ee..87e6f8d 100644
 +   pthread_mutex_lock(&dw_stats_lock);
 +   unsigned i = 0;
 +   for (; i < ARRAY_SIZE(dw_name_stats) - 1; i++)
-+      if (!dw_name_stats[i].name || !strcmp(dw_name_stats[i].name, name))
++      if (!dw_name_stats[i].name[0] || !strncmp(dw_name_stats[i].name, name, sizeof(dw_name_stats[i].name) - 1))
 +         break;
-+   if (!dw_name_stats[i].name)
-+      dw_name_stats[i].name = i == ARRAY_SIZE(dw_name_stats) - 1 ? "other" : name;
++   if (!dw_name_stats[i].name[0])
++      snprintf(dw_name_stats[i].name, sizeof(dw_name_stats[i].name), "%s", i == ARRAY_SIZE(dw_name_stats) - 1 ? "other" : name);
 +   dw_name_stats[i].count++;
 +   dw_name_stats[i].bytes += bytes;
 +   dw_name_stats[i].ns += took;
@@ -116,7 +116,7 @@ index b03c6ee..87e6f8d 100644
 +                (unsigned)dw_cache_stats[3], (unsigned long long)(dw_cache_stats[4] >> 10));
 +   if (n > 0)
 +      at += (unsigned)n;
-+   for (unsigned i = 0; i < ARRAY_SIZE(dw_name_stats) && dw_name_stats[i].name && at + 60 < size; i++) {
++   for (unsigned i = 0; i < ARRAY_SIZE(dw_name_stats) && dw_name_stats[i].name[0] && at + 60 < size; i++) {
 +      n = snprintf(out + at, size - at, "KB %.24s n%llu %lluKB %llums\n", dw_name_stats[i].name,
 +                   (unsigned long long)dw_name_stats[i].count, (unsigned long long)(dw_name_stats[i].bytes >> 10),
 +                   (unsigned long long)(dw_name_stats[i].ns / 1000000));
