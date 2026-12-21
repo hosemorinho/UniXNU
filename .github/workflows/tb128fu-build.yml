@@ -200,7 +200,7 @@ jobs:
           s = p.read_text()
           repls = [
               ('  uint32_t dpu = 0, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));\n  PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));',
-               '  uint32_t dpu = 2, scanout = 2;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));\n  PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));\n  PE_parse_boot_argn ("tb128fu-dpu-scanout", &scanout, sizeof (scanout));'),
+               '  uint32_t dpu = 0, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));\n  PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));\n  PE_parse_boot_argn ("tb128fu-dpu-scanout", &scanout, sizeof (scanout));'),
               ('((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)',
                '((smr ^ (0x420U + 2 * k)) & 0x7fff & ~mask)'),
               ('  l1[0] = pa | 3;\n  l1[2] = 0x80000000ULL | attrs | 1;',
@@ -248,7 +248,7 @@ jobs:
                '    bool directTried=false;\n'
                '    void startDirect() {\n'
                '        if(directOn || directTried)return;\n'
-               '        unsigned mode=2;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));\n'
+               '        unsigned mode=0;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));\n'
                '        PE_parse_boot_argn("tb128fu-dpu-scanout",&mode,sizeof(mode));\n'
                '        if(mode<2 || !primary){native_legacy_direct[15]=0xdead0001U|(mode<<8)|(primary?1U:0U);return;}\n'
                '        if(!&native_ufs_dpu_map || !&native_ufs_dpu_state){native_legacy_direct[15]=0xdead0002U;return;}\n'
