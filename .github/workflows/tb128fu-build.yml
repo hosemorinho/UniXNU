@@ -110,7 +110,7 @@ jobs:
             out/tb128fu/tree/build/adreno-metal-plugin/com.apple.iomfb_fdr_loader.plist
             out/tb128fu/tree/build/adreno-metal-plugin/com.apple.bluetoothd.plist
             out/tb128fu/tree/build/adreno-metal-plugin/trust.json
-          key: tb128fu-${{ inputs.cache_version }}-gpu-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-turnip-darwin.py', 'scripts/build-adreno-metal-plugin.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/gen-turnip-smoke-shaders.py', 'scripts/data/adreno-compiler-inputs.json', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/**', 'drivers/Adreno740/**', 'kits/AdrenoPM4/**', 'patches/mesa/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
+          key: tb128fu-${{ inputs.cache_version }}-gpu-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-turnip-darwin.py', 'scripts/build-adreno-metal-plugin.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/gen-turnip-smoke-shaders.py', 'scripts/data/adreno-compiler-inputs.json', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/**', 'device/drivers/AdrenoMetal/**', 'drivers/Adreno740/**', 'kits/AdrenoPM4/**', 'patches/mesa/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
       - name: Cache UEFI firmware volume
         id: cache-uefi
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -255,7 +255,7 @@ jobs:
           python3 scripts/make-owner-trust-bundle.py
           mkdir -p build/gpu-addon
           rm -f build/gpu-addon/ngpu.addon
-          python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences --audio-hal build/tb128fu-audio-hal build/gpu-addon/ngpu.addon
+          python3 scripts/make-gpu-addon.py --publish --clients '*' --audio-hal build/tb128fu-audio-hal build/gpu-addon/ngpu.addon
           cat build/adreno-metal-plugin/trust.json build/tb128fu-audio-hal/trust.json
       - name: Build the payload
         env:

@@ -45,9 +45,50 @@ exe = bundle / 'NativeAdrenoMetal'
 # render server's sandbox may refuse to read the list file beside the bundle, and the plugin then primes from this copy (PrimeShaders.h).
 PRIME_LIST = ROOT / 'build/prime-list.txt'
 prime_section = [f'-Wl,-sectcreate,__DATA,__primelist,{PRIME_LIST}'] if PRIME_LIST.is_file() else []
+# Stage NativeAdrenoMetalPlugin.mm with two targeted multi-app fixes for iPadOS 17:
+#   1) Apply NativeMetalWithhold (apple-families) only in backboardd so apps/SpringBoard/Widgets retain MTLGPUFamilyApple2
+#      for CoreImage/RenderBox instead of falling back to unimplemented OpenGL ES.
+#   2) In clientDevice(), try <CACHE_DIR>/com.apple.metal/m2v first (sandbox-allowed on iPadOS 17) before <CACHE_DIR>/m2v
+#      and <TEMP_DIR>/m2v, leaving backboardd's persistent cache path untouched.
+plugin_src = (ROOT / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm').read_text()
+old_withhold = 'if (CFTypeRef withhold = copyProperty ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr)'
+new_withhold = 'if (CFTypeRef withhold = copyProperty && strcmp(getprogname(), "backboardd") == 0 ? copyProperty(port, CFSTR("NativeMetalWithhold"), kCFAllocatorDefault, 0) : nullptr)'
+if old_withhold not in plugin_src:
+    raise SystemExit('build-adreno-metal-plugin.py: NativeMetalWithhold anchor not found in NativeAdrenoMetalPlugin.mm')
+plugin_src = plugin_src.replace(old_withhold, new_withhold, 1)
+old_client_cache = (
+    '    char candidates[2][512] = {};\n'
+    '    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;\n'
+    '    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;\n'
+    '    id device = nil;\n'
+    '    const char *lastError = "";\n'
+    '    unsigned usable = 0;\n'
+    '    for (unsigned i = 0; i < 2 && !device; ++i) {\n'
+    '        if (!candidates[i][0]) continue;\n'
+    '        strlcat(candidates[i], "m2v", sizeof candidates[i]);'
+)
+new_client_cache = (
+    '    char candidates[3][512] = {};\n'
+    '    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 40)) candidates[0][0] = 0;\n'
+    '    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;\n'
+    '    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[2], sizeof candidates[2] - 16)) candidates[2][0] = 0;\n'
+    '    id device = nil;\n'
+    '    const char *lastError = "";\n'
+    '    unsigned usable = 0;\n'
+    '    for (unsigned i = 0; i < 3 && !device; ++i) {\n'
+    '        if (!candidates[i][0]) continue;\n'
+    '        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); '
+    'mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}\n'
+    '        strlcat(candidates[i], "m2v", sizeof candidates[i]);'
+)
+if old_client_cache not in plugin_src:
+    raise SystemExit('build-adreno-metal-plugin.py: clientDevice cache candidates anchor not found in NativeAdrenoMetalPlugin.mm')
+plugin_src = plugin_src.replace(old_client_cache, new_client_cache, 1)
+plugin_mm = OUT / 'NativeAdrenoMetalPlugin.mm'
+plugin_mm.write_text(plugin_src)
 subprocess.run([*(['xcrun', 'clang++'] + base[2:]), '-std=c++17', '-fobjc-arc', '-Wno-deprecated-declarations', '-bundle',
-                '-I', ROOT / 'drivers/Adreno740', '-I', ROOT / 'kits/AdrenoPM4', '-I', VULKAN_INCLUDE, '-I', ROOT / 'build/turnip-smoke',
-                '-x', 'objective-c++', ROOT / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm',
+                '-I', ROOT / 'drivers/AdrenoMetal', '-I', ROOT / 'drivers/Adreno740', '-I', ROOT / 'kits/AdrenoPM4', '-I', VULKAN_INCLUDE, '-I', ROOT / 'build/turnip-smoke',
+                '-x', 'objective-c++', plugin_mm,
                 ROOT / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', '-x', 'none', pm4, BRIDGE,
                 '-Wl,-dead_strip', *prime_section, '-lobjc', '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-o', exe],
                check=True)
