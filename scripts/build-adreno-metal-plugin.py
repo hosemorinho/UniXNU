@@ -435,6 +435,7 @@ new_brief = (
     ' if(probs && n>0 && (size_t)n+4<size){\n'
     '  std::lock_guard<std::mutex> lock(gProblemLock);\n'
     '  const char *fp=strncmp(gFirstProblem,"native-metal: ",14)?gFirstProblem:gFirstProblem+14;\n'
+    '  if(!strncmp(fp,"command buffer refused: ",24))fp+=24;\n'
     '  if(fp[0]){int m=snprintf(out+n,size-(size_t)n," %.24s",fp);if(m>0)n+=m;}\n'
     ' }'
 )
