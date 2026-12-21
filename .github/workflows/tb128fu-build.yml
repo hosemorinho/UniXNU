@@ -298,6 +298,20 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          dev = os.environ.get('DEVELOPER_DIR', '')
+          pat = re.compile(r'/Applications/Xcode_[^/"]+\.app/Contents/Developer')
+          sdk_pat = re.compile(r'(iPhoneOS|MacOSX)[0-9]+\.[0-9]+\.sdk')
+          if dev:
+              for p in Path('out/tb128fu/tree/build/xnu').rglob('*.cpo.json'):
+                  t = p.read_text()
+                  nt = sdk_pat.sub(r'\1.sdk', pat.sub(dev, t))
+                  if nt != t:
+                      p.write_text(nt)
+                      print(f'Normalized DEVELOPER_DIR/SDK -> {dev} in {p}')
+          PY
           ./unixnu build kernel -D device
           ls -l out/tb128fu/kernel/kernel.macho
       - name: Install the GPU user space build tools
