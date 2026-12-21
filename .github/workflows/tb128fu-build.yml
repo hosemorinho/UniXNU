@@ -195,7 +195,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          p = Path('out/tb128fu/tree/drivers/Tb128fuUfs/NativeUfs.cpp')
+          p = Path('device/drivers/Tb128fuUfs/NativeUfs.cpp')
           s = p.read_text()
           old1 = '  uint32_t dpu = 0, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));'
           new1 = '  uint32_t dpu = 2, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));'
@@ -204,7 +204,7 @@ jobs:
           if s.count(old1) != 1 or s.count(old2) != 1:
               raise SystemExit(f'Unexpected Tb128fuUfs pattern counts: {s.count(old1)}, {s.count(old2)}')
           p.write_text(s.replace(old1, new1, 1).replace(old2, new2, 1))
-          print('Patched Tb128fuUfs NativeUfs.cpp for SM6225 read-only DPU SMMU probe (0x420/0x422)')
+          print('Patched device/drivers/Tb128fuUfs/NativeUfs.cpp for SM6225 read-only DPU SMMU probe (0x420/0x422)')
           PY
       - name: Restore the owner key and Data seed
         env:

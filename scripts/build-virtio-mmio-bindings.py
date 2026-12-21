@@ -46,8 +46,26 @@ compiled = [relocations.get(vtable + 16 + i * 8) for i in range(190)]
 if not all(compiled) or vtable + 16 + 190 * 8 in relocations or '___cxa_pure_virtual' in compiled:
     raise SystemExit('Concrete block class has missing/additional/pure virtual methods')
 all_names = list(dict.fromkeys(compiled + [r['reference_name'] for r in audit['methods']]))
-demangled = subprocess.check_output(['xcrun', 'c++filt'], input='\n'.join(n[1:] for n in all_names) + '\n', text=True).splitlines()
-readable = dict(zip(all_names, demangled))
+def demangle_all(names):
+    for cmd, transform in (
+        (['xcrun', 'c++filt', '-n'], lambda s: s[1:]),
+        (['xcrun', 'c++filt'], lambda s: s),
+        (['xcrun', 'c++filt'], lambda s: s[1:]),
+        (['c++filt', '-n'], lambda s: s[1:]),
+    ):
+        try:
+            out = subprocess.check_output(cmd, input='\n'.join(transform(n) for n in names) + '\n', text=True).splitlines()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if len(out) == len(names) and any('::' in line for line in out):
+            return dict(zip(names, out))
+    raise SystemExit(f'c++filt failed to demangle {len(names)} symbols; sample={names[:5]}')
+readable = demangle_all(all_names)
+def method_tail(name):
+    text = readable[name]
+    if '::' not in text:
+        raise SystemExit(f'Failed to demangle symbol {name!r} -> {text!r}')
+    return text.split('::', 1)[1]
 overrides = 0
 for row, actual in zip(audit['methods'], compiled):
     expected = row['reference_name']
@@ -56,7 +74,7 @@ for row, actual in zip(audit['methods'], compiled):
         if not own:
             raise SystemExit('A required transport operation is not implemented')
     elif actual != expected:
-        if not own or (row['slot'] not in (0, 1) and readable[actual].split('::', 1)[1] != readable[expected].split('::', 1)[1]):
+        if not own or (row['slot'] not in (0, 1) and method_tail(actual) != method_tail(expected)):
             raise SystemExit('Concrete subclass dispatch mismatch at slot ' + str(row['slot']))
     overrides += own
 kernel_path = ROOT / 'build/xnu-prelink/native-apfs-load-positive.macho'
