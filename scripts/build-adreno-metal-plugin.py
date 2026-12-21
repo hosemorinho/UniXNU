@@ -102,17 +102,55 @@ plugin_src = plugin_src.replace(old_client_cache, new_client_cache, 1)
 plugin_mm = OUT / 'NativeAdrenoMetalPlugin.mm'
 plugin_mm.write_text(plugin_src)
 
-# Stage NativeBridgeMetalFrontend.mm with two targeted fixes:
+# Stage NativeBridgeMetalFrontend.mm with targeted stability and compatibility fixes:
 #   1) Implement Apple SPI newFunctionWithName:constantValues:pipelineLibrary:error: (and completionHandler:) on NBLibrary
 #      so AVFoundation/CoreImage/media callers never throw NSInvalidArgumentException.
 #   2) Backport fillBaseLimits(id) from UniXNU/AdrenoMetal@25abe62b so frameworks reading _MTLDevice->_limits directly
 #      see real 2D texture/buffer limits instead of 0x0.
+#   3) Backport 16-byte IOSurface row alignment (UniXNU/AdrenoMetal@e0d8c3c9) and iOS 64-byte linear alignment clamp
+#      (UniXNU/AdrenoMetal@35f60e8b) so CoreImage/IconFoundation/QuartzCore stop rejecting 16/32/64B-aligned glyphs & textures.
+#   4) Run Turnip NIR/ir3 shader compilation and command-buffer commit on an 8 MiB stack worker thread whenever the caller
+#      is on a small (< 2 MiB) iOS GCD thread stack, eliminating SpringBoard/app SIGSEGV stack overflows.
 frontend_src = (ROOT / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm').read_text()
 old_rt_hdr = '#import <objc/runtime.h>'
 new_rt_hdr = '#import <objc/runtime.h>\n#import <objc/message.h>'
 if old_rt_hdr not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: objc/runtime.h anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_rt_hdr, new_rt_hdr, 1)
+old_device_global = 'static NmbDevice *gDevice;'
+large_stack_helper = '''static NmbDevice *gDevice;
+template <typename R, typename F>
+static R runOnLargeStack(F &&fn, std::string *errOut = nullptr) {
+ if (pthread_get_stacksize_np(pthread_self()) >= (2u << 20)) {
+  R r = fn();
+  if (errOut && !r) { const char *e = nmb_last_error(); if (e && *e) *errOut = e; }
+  return r;
+ }
+ struct Box { F *fn; R result{}; std::string err; };
+ Box box{&fn, R{}, {}};
+ pthread_attr_t attr;
+ pthread_attr_init(&attr);
+ pthread_attr_setstacksize(&attr, 8u << 20);
+ pthread_t th = nullptr;
+ if (pthread_create(&th, &attr, [](void *arg) -> void * {
+   auto *b = static_cast<Box *>(arg);
+   b->result = (*b->fn)();
+   if (!b->result) { const char *e = nmb_last_error(); if (e && *e) b->err = e; }
+   return nullptr;
+  }, &box) == 0) {
+  pthread_join(th, nullptr);
+  pthread_attr_destroy(&attr);
+  if (errOut && !box.err.empty()) *errOut = box.err;
+  return box.result;
+ }
+ pthread_attr_destroy(&attr);
+ R r = fn();
+ if (errOut && !r) { const char *e = nmb_last_error(); if (e && *e) *errOut = e; }
+ return r;
+}'''
+if old_device_global not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: gDevice anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_device_global, large_stack_helper, 1)
 old_lib_fn = (
     '- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {\n'
     ' NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];\n'
@@ -139,10 +177,102 @@ if old_dev_decl not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: NBDeviceMethods anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_dev_decl, new_dev_decl, 1)
 old_init_limits = '- (void)initLimits {}'
-new_init_limits = '- (void)initLimits {fillBaseLimits(self);}'
+new_init_limits = (
+    '- (NSUInteger)iosurfaceTextureAlignmentBytes {return 16;}\n'
+    '- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {return 16;}\n'
+    '- (void)initLimits {fillBaseLimits(self);}'
+)
 if old_init_limits not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: initLimits anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_init_limits, new_init_limits, 1)
+old_commit_call = (
+    '  const bool submitted=nmb_command_buffer_on_completed(_handle,completed,context) &&\n'
+    '     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle);\n'
+    '  gTimeCommit.add(began);\n'
+    '  if(submitted) {[self fireEarly];return;}\n'
+    '  (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers\n'
+    '  [self refuse:[@"commit: " stringByAppendingString:lastError()]];'
+)
+new_commit_call = (
+    '  std::string commitErr;\n'
+    '  const bool submitted=nmb_command_buffer_on_completed(_handle,completed,context) &&\n'
+    '     nmb_command_buffer_on_scheduled(_handle,scheduled,context) &&\n'
+    '     runOnLargeStack<bool>([&]{return nmb_command_buffer_commit(_handle);},&commitErr);\n'
+    '  gTimeCommit.add(began);\n'
+    '  if(submitted) {[self fireEarly];return;}\n'
+    '  (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers\n'
+    '  NSString *why=commitErr.empty()?lastError():[NSString stringWithUTF8String:commitErr.c_str()];\n'
+    '  [self refuse:[@"commit: " stringByAppendingString:why]];'
+)
+if old_commit_call not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: commit anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_commit_call, new_commit_call, 1)
+old_comp1 = (
+    ' NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);gTimePipeline.add(pipelineBegan);\n'
+    ' if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);'
+)
+new_comp1 = (
+    ' std::string compErr;\n'
+    ' NmbComputePipeline *handle=runOnLargeStack<NmbComputePipeline *>([&]{return nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);},&compErr);gTimePipeline.add(pipelineBegan);\n'
+    ' if(!handle){NSString *m=[NSString stringWithFormat:@"compute pipeline: %s",compErr.empty()?nmb_last_error():compErr.c_str()];if(error)*error=nbError(m);noteProblem(m);return nil;}'
+)
+if old_comp1 not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: compute pipeline 1 anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_comp1, new_comp1, 1)
+old_comp2 = (
+    ' NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);gTimePipeline.add(pipelineBegan);\n'
+    ' if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);'
+)
+new_comp2 = (
+    ' std::string compErr;\n'
+    ' NmbComputePipeline *handle=runOnLargeStack<NmbComputePipeline *>([&]{return nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);},&compErr);gTimePipeline.add(pipelineBegan);\n'
+    ' if(!handle){NSString *m=[NSString stringWithFormat:@"compute pipeline: %s",compErr.empty()?nmb_last_error():compErr.c_str()];if(error)*error=nbError(m);noteProblem(m);return nil;}'
+)
+if old_comp2 not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: compute pipeline 2 anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_comp2, new_comp2, 1)
+old_rend = (
+    ' NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);delete p;gTimePipeline.add(pipelineBegan);\n'
+    ' journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));\n'
+    ' if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);'
+)
+new_rend = (
+    ' std::string rendErr;\n'
+    ' NmbRenderPipeline *handle=runOnLargeStack<NmbRenderPipeline *>([&]{return nmb_render_pipeline_new_with_options(gDevice,p,&creation);},&rendErr);delete p;gTimePipeline.add(pipelineBegan);\n'
+    ' const char *errStr=rendErr.empty()?nmb_last_error():rendErr.c_str();\n'
+    ' journalRenderPipeline(d,pipelineBegan,handle?nullptr:errStr,gJournalPath.empty()?std::string():NBCost::now().since(costBegan));\n'
+    ' if(!handle){NSString *m=[NSString stringWithFormat:@"render pipeline: %s",errStr];if(error)*error=nbError(m);noteProblem(m);return nil;}'
+)
+if old_rend not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: render pipeline anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_rend, new_rend, 1)
+old_dev_open = ' gDevice=nmb_device_open(loader,cache);'
+new_dev_open = ' gDevice=runOnLargeStack<NmbDevice *>([&]{return nmb_device_open(loader,cache);});'
+if old_dev_open not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: nmb_device_open anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_dev_open, new_dev_open, 1)
+old_ask_store = (
+    ' if(cmd==family && ((withholdApple1 && arg==1001) || (withholdApple && arg>=1001 && arg<2000 && !(apple2Client && arg==1002))))value=0;\n'
+    ' std::lock_guard<std::mutex> lock(gArgAnswerLock);'
+)
+new_ask_store = (
+    ' static const SEL minLinAlign=sel_registerName("minimumLinearTextureAlignmentForPixelFormat:");\n'
+    ' if(cmd==minLinAlign){if(value>64)value=64;else if(value && value<16)value=16;}\n'
+    ' if(cmd==family && ((withholdApple1 && arg==1001) || (withholdApple && arg>=1001 && arg<2000 && !(apple2Client && arg==1002))))value=0;\n'
+    ' std::lock_guard<std::mutex> lock(gArgAnswerLock);'
+)
+if old_ask_store not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: askAnswer anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_ask_store, new_ask_store, 1)
+old_xr10 = '   if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;'
+new_xr10 = (
+    '   if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;\n'
+    '   if(!strcmp(name,"iosurfaceTextureAlignmentBytes") || !strcmp(name,"iosurfaceReadOnlyTextureAlignmentBytes"))value=16;\n'
+    '   if(!strcmp(name,"linearTextureAlignmentBytes") || !strcmp(name,"deviceLinearTextureAlignmentBytes") || !strcmp(name,"deviceLinearReadOnlyTextureAlignmentBytes")){if(value>64)value=64;else if(value && value<16)value=16;}'
+)
+if old_xr10 not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: supportsExtendedXR10Formats anchor not found in NativeBridgeMetalFrontend.mm')
+frontend_src = frontend_src.replace(old_xr10, new_xr10, 1)
 old_install_ans = 'static void installAnswers(Class cls) {'
 fill_base_limits = '''static void fillBaseLimits(id device) {
  Class base=objc_getClass("_MTLDevice");
@@ -165,7 +295,7 @@ fill_base_limits = '''static void fillBaseLimits(id device) {
  unsigned filled=0;
  for(const auto &answer:gAnswers) {
   const char *name=sel_getName(answer.first);
-  if(strncmp(name,"max",3) && strncmp(name,"min",3))continue;
+  if(strncmp(name,"max",3) && strncmp(name,"min",3) && !strstr(name,"Alignment"))continue;
   Method own=class_getInstanceMethod(object_getClass(device),answer.first),original=class_getInstanceMethod(base,answer.first);
   if(!own || !original || method_getTypeEncoding(own)[0]!='Q' || method_getNumberOfArguments(original)!=2)continue;
   NSUInteger (*getter)(id,SEL)=(NSUInteger (*)(id,SEL))method_getImplementation(original);

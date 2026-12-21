@@ -117,6 +117,14 @@ jobs:
         with:
           path: uefi-tb128fu/Build/tb128fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
           key: tb128fu-${{ inputs.cache_version }}-uefi-${{ steps.uefi-rev.outputs.sha }}-${{ hashFiles('package/**', 'drivers/DarwinBoot/**', 'feeds.toml', 'components.toml') }}
+      - name: Cache PNG wallpaper overlay and shader prime list
+        id: cache-os-assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/tb128fu/tree/build/wallpaper-overlay
+            out/tb128fu/tree/build/prime-list.txt
+          key: tb128fu-${{ inputs.cache_version }}-osassets-${{ hashFiles('scripts/make-wallpaper-overlay.py', 'scripts/make-gpu-addon.py') }}
 
       - name: Show cache status
         run: |
@@ -126,6 +134,7 @@ jobs:
           echo "xnuobj=${{ steps.cache-xnuobj.outputs.cache-hit }}"
           echo "gpu=${{ steps.cache-gpu.outputs.cache-hit }}"
           echo "uefi=${{ steps.cache-uefi.outputs.cache-hit }}"
+          echo "os_assets=${{ steps.cache-os-assets.outputs.cache-hit }}"
 
       - name: Select Xcode
         run: |
@@ -168,8 +177,10 @@ jobs:
           ./unixnu fetch -D device
           if [ "${{ steps.cache-rootprep.outputs.cache-hit }}" != "true" ]; then
             ./unixnu ipsw fetch OS "Cryptex1,SystemOS"
+          elif [ "${{ steps.cache-os-assets.outputs.cache-hit }}" != "true" ]; then
+            ./unixnu ipsw fetch OS
           else
-            echo "rootprep cache hit: skipping 8.5 GB OS/SystemOS DMG download"
+            echo "rootprep & os-assets cache hit: skipping OS/SystemOS DMG download"
           fi
           ./unixnu ipsw fetch
       - name: Assemble the build tree
@@ -223,6 +234,44 @@ jobs:
             --openssl-prefix "$(brew --prefix openssl@3)"
       - name: Re-select the configuration with the new Data UUID
         run: ./unixnu defconfig tb128fu_defconfig -D device
+      - name: Extract PNG wallpaper overlay and shader prime list
+        if: steps.cache-os-assets.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, plistlib, shutil, subprocess
+          from pathlib import Path
+
+          ws = Path(os.environ['GITHUB_WORKSPACE'])
+          tree = ws / 'out/tb128fu/tree'
+          dmg = ws / 'out/ipsw/21H461/044-76040-038.dmg'
+          if not dmg.is_file():
+              raise SystemExit(f'Missing OS DMG: {dmg}')
+          mount = Path(os.environ['RUNNER_TEMP']) / 'os-assets-mount'
+          mount.mkdir(parents=True, exist_ok=True)
+          attached = plistlib.loads(subprocess.check_output([
+              'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
+              '-mountpoint', str(mount), '-plist', str(dmg)
+          ]))
+          whole = next(e['dev-entry'] for e in attached['system-entities'] if e.get('content-hint') == 'GUID_partition_scheme')
+          try:
+              wp_out = tree / 'build/wallpaper-overlay'
+              shutil.rmtree(wp_out, ignore_errors=True)
+              subprocess.run(['python3', str(tree / 'scripts/make-wallpaper-overlay.py'), str(mount), str(wp_out)], check=True)
+              metallibs = sorted(
+                  '/' + p.relative_to(mount).as_posix()
+                  for p in (mount / 'System').rglob('*.metallib')
+                  if p.is_file() and not any(ch.isspace() for ch in p.relative_to(mount).as_posix())
+              )
+              if not metallibs:
+                  raise SystemExit('No .metallib files found in OS volume')
+              prime_out = tree / 'build/prime-list.txt'
+              prime_out.parent.mkdir(parents=True, exist_ok=True)
+              prime_out.write_text('\n'.join(metallibs) + '\n')
+              print(f'Extracted wallpaper overlay ({len(list(wp_out.iterdir()))} files) and {len(metallibs)} metallib entries')
+          finally:
+              subprocess.run(['hdiutil', 'detach', whole], check=False)
+          PY
       - name: Build the kernel
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -263,7 +312,11 @@ jobs:
           python3 scripts/make-owner-trust-bundle.py
           mkdir -p build/gpu-addon
           rm -f build/gpu-addon/ngpu.addon
-          python3 scripts/make-gpu-addon.py --publish --clients '*' --audio-hal build/tb128fu-audio-hal build/gpu-addon/ngpu.addon
+          python3 scripts/make-gpu-addon.py --publish --clients '*' \
+            --wallpaper build/wallpaper-overlay \
+            --prime-list build/prime-list.txt \
+            --audio-hal build/tb128fu-audio-hal \
+            build/gpu-addon/ngpu.addon
           cat build/adreno-metal-plugin/trust.json build/tb128fu-audio-hal/trust.json
       - name: Build the payload
         env:

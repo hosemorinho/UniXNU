@@ -14,8 +14,8 @@ from pathlib import Path
 ANIMATION = ('Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/'
              '7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca')
 IMAGES = ('J120', 'J120-Dark')
-# The HEIC images are 3416 pixels square; PNG at that size does not fit the boot payload. The layers stretch their contents to their bounds.
-EDGE = 2732
+# The HEIC images are 3416 pixels square; PNG at that size does not fit the boot payload. 2000 px matches TB128FU's 1200x2000 panel height 1:1.
+EDGE = 2000
 
 
 def main():
