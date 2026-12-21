@@ -191,20 +191,103 @@ jobs:
           ./unixnu ipsw fetch
       - name: Assemble the build tree
         run: ./unixnu tree -D device
-      - name: Patch SM6225 display SMMU read-only probe in Tb128fuUfs
+      - name: Patch SM6225 display SMMU and zero-copy direct scanout
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          # 1) Tb128fuUfs: SM6225 display SIDs 0x420/0x422 + identity-map 0x40000000..0x7fffffff (cont_splash 0x5c000000) + enable scanout=2
           p = Path('device/drivers/Tb128fuUfs/NativeUfs.cpp')
           s = p.read_text()
-          old1 = '  uint32_t dpu = 0, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));'
-          new1 = '  uint32_t dpu = 2, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));'
-          old2 = '((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)'
-          new2 = '((smr ^ (0x420U + 2 * k)) & 0x7fff & ~mask)'
-          if s.count(old1) != 1 or s.count(old2) != 1:
-              raise SystemExit(f'Unexpected Tb128fuUfs pattern counts: {s.count(old1)}, {s.count(old2)}')
-          p.write_text(s.replace(old1, new1, 1).replace(old2, new2, 1))
-          print('Patched device/drivers/Tb128fuUfs/NativeUfs.cpp for SM6225 read-only DPU SMMU probe (0x420/0x422)')
+          repls = [
+              ('  uint32_t dpu = 0, scanout = 0;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));\n  PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));',
+               '  uint32_t dpu = 2, scanout = 2;\n  PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));\n  PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));\n  PE_parse_boot_argn ("tb128fu-dpu-scanout", &scanout, sizeof (scanout));'),
+              ('((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)',
+               '((smr ^ (0x420U + 2 * k)) & 0x7fff & ~mask)'),
+              ('  l1[0] = pa | 3;\n  l1[2] = 0x80000000ULL | attrs | 1;',
+               '  l1[0] = pa | 3;\n  l1[1] = 0x40000000ULL | attrs | 1;\n  l1[2] = 0x80000000ULL | attrs | 1;'),
+          ]
+          for old, new in repls:
+              if s.count(old) != 1:
+                  raise SystemExit(f'Tb128fuUfs pattern count {s.count(old)} for {old[:48]!r}')
+              s = s.replace(old, new, 1)
+          p.write_text(s)
+          print('Patched Tb128fuUfs/NativeUfs.cpp for SM6225 direct scanout (0x420/0x422 + l1[1] 0x40000000)')
+
+          # 2) GopFramebuffer: SM6225 MDP5 (0x5e01000), auto-detect VIG0 (0x4000/BIT0) or DMA0 (0x24000/BIT11) holding 0x5c000000; safe fallback if unmatched
+          g = Path('device/drivers/GopFramebuffer/NativeLegacyDisplay.cpp')
+          gs = g.read_text()
+          grepls = [
+              ('extern "C" {volatile uint32_t native_legacy_direct[9];}',
+               'extern "C" {volatile uint32_t native_legacy_direct[16];}'),
+              ('    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
+               '    void startDirect() {\n'
+               '        unsigned mode=0;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));\n'
+               '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
+               '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
+               '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+               '        if(memory)memory->release();\n'
+               '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
+               '        IOWorkLoop *loop=getWorkLoop();\n'
+               '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+               '        if(!mdpMap || !directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+               '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);\n'
+               '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
+               '            return;\n'
+               '        }\n'
+               '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+               '        directOn=true;\n'
+               '    }\n'
+               '    void flip(uint32_t iova,uint32_t stride) {\n'
+               '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
+               '        __asm__ volatile("dsb sy" ::: "memory");\n'
+               '        mdp[kCtlFlush/4]=0x3;\n'
+               '        __asm__ volatile("dsb sy" ::: "memory");\n'
+               '    }',
+               '    static constexpr uint32_t kCtlFlush=0x1018,kBootIova=0x5c000000U,kBootStride=0x12c0;\n'
+               '    uint32_t directPipeOff=0x4000,directFlushBit=0x1;\n'
+               '    void startDirect() {\n'
+               '        unsigned mode=2;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof(mode));\n'
+               '        PE_parse_boot_argn("tb128fu-dpu-scanout",&mode,sizeof(mode));\n'
+               '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
+               '        IODeviceMemory *memory=IODeviceMemory::withRange(0x5e01000,0x8f000);\n'
+               '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+               '        if(memory)memory->release();\n'
+               '        if(!mdpMap)return;\n'
+               '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+               '        const uint32_t v0a=mdp[(0x4000+0x14)/4],v0s=mdp[(0x4000+0x24)/4];\n'
+               '        const uint32_t d0a=mdp[(0x24000+0x14)/4],d0s=mdp[(0x24000+0x24)/4];\n'
+               '        const uint32_t ctl0=mdp[0x1000/4],ctlf=mdp[kCtlFlush/4];\n'
+               '        native_legacy_direct[9]=v0a;native_legacy_direct[10]=v0s;\n'
+               '        native_legacy_direct[11]=d0a;native_legacy_direct[12]=d0s;\n'
+               '        native_legacy_direct[13]=ctl0;native_legacy_direct[14]=ctlf;\n'
+               '        if(v0a==kBootIova){directPipeOff=0x4000;directFlushBit=0x1;native_legacy_direct[15]=1;}\n'
+               '        else if(d0a==kBootIova){directPipeOff=0x24000;directFlushBit=0x800;native_legacy_direct[15]=2;}\n'
+               '        else {native_legacy_direct[15]=0;mdp=nullptr;OSSafeReleaseNULL(mdpMap);return;}\n'
+               '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
+               '        IOWorkLoop *loop=getWorkLoop();\n'
+               '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+               '        if(!directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+               '            mdp=nullptr;OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);\n'
+               '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
+               '            return;\n'
+               '        }\n'
+               '        directOn=true;\n'
+               '    }\n'
+               '    void flip(uint32_t iova,uint32_t stride) {\n'
+               '        mdp[(directPipeOff+0x14)/4]=iova;mdp[(directPipeOff+0x24)/4]=stride&0xffff;\n'
+               '        __asm__ volatile("dsb sy" ::: "memory");\n'
+               '        mdp[kCtlFlush/4]=directFlushBit;\n'
+               '        __asm__ volatile("dsb sy" ::: "memory");\n'
+               '    }'),
+              ('if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}',
+               'if((mdp[kCtlFlush/4]&directFlushBit) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}'),
+          ]
+          for old, new in grepls:
+              if gs.count(old) != 1:
+                  raise SystemExit(f'NativeLegacyDisplay pattern count {gs.count(old)} for {old[:48]!r}')
+              gs = gs.replace(old, new, 1)
+          g.write_text(gs)
+          print('Patched GopFramebuffer/NativeLegacyDisplay.cpp for SM6225 MDP5 direct scanout')
           PY
       - name: Restore the owner key and Data seed
         env:

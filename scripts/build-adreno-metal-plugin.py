@@ -413,6 +413,11 @@ static void installAnswers(Class cls) {'''
 if old_install_ans not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: installAnswers anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_install_ans, fill_base_limits, 1)
+old_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"]) {'
+new_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"] && ![what hasPrefix:@"native-metal: base limits"]) {'
+if old_first_prob not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: gFirstProblem anchor not found')
+frontend_src = frontend_src.replace(old_first_prob, new_first_prob, 1)
 old_brief = (
     ' const int n=snprintf(out,size,"t%llu p%llu/%llu/%llu v%llu/%llu c%llu/%llu l%llu/%llu f%llu/%llu",\n'
     '  gJournalBegan?(unsigned long long)((nowUs()-gJournalBegan)/1000000):0ULL,(unsigned long long)gTimePipeline.count.load(),\n'
