@@ -345,6 +345,6 @@ jobs:
       - name: Prune transient binaries before cache save
         run: |
           set -euo pipefail
-          rm -f out/tb128fu/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.*
+          rm -rf out/tb128fu/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.*
           rm -rf out/tb128fu/tree/build/xnu/ios-sym out/tb128fu/tree/build/xnu/ios-dst
-          rm -f out/ipsw/21H461/*.dmg out/ipsw/21H461/*.dmg.partial
+          rm -rf out/ipsw/21H461/*.dmg out/ipsw/21H461/*.dmg.partial
