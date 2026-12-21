@@ -299,18 +299,30 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, re
+          import json, os, re, subprocess
           from pathlib import Path
           dev = os.environ.get('DEVELOPER_DIR', '')
           pat = re.compile(r'/Applications/Xcode_[^/"]+\.app/Contents/Developer')
           sdk_pat = re.compile(r'(iPhoneOS|MacOSX)[0-9]+\.[0-9]+\.sdk')
+          clang = f'{dev}/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang' if dev else 'clang'
+          drop_static_dtor_eq = subprocess.run(
+              [clang, '-fc++-static-destructors=none', '-fsyntax-only', '-x', 'c++', '-'],
+              input='', text=True, capture_output=True
+          ).returncode != 0
+          use_no_static_dtor = drop_static_dtor_eq and subprocess.run(
+              [clang, '-fno-c++-static-destructors', '-fsyntax-only', '-x', 'c++', '-'],
+              input='', text=True, capture_output=True
+          ).returncode == 0
           if dev:
               for p in Path('out/tb128fu/tree/build/xnu').rglob('*.cpo.json'):
                   t = p.read_text()
                   nt = sdk_pat.sub(r'\1.sdk', pat.sub(dev, t))
+                  if drop_static_dtor_eq and '"-fc++-static-destructors=none"' in nt:
+                      rep = '"-fno-c++-static-destructors"' if use_no_static_dtor else '"-Wno-unknown-warning-option"'
+                      nt = nt.replace('"-fc++-static-destructors=none"', rep)
                   if nt != t:
                       p.write_text(nt)
-                      print(f'Normalized DEVELOPER_DIR/SDK -> {dev} in {p}')
+                      print(f'Normalized DEVELOPER_DIR/SDK/flags -> {dev} in {p}')
           PY
           ./unixnu build kernel -D device
           ls -l out/tb128fu/kernel/kernel.macho
