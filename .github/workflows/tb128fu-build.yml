@@ -8,6 +8,11 @@ on:
         required: false
         default: 'macos-26'
         type: string
+      cache_version:
+        description: 'Cache namespace (bump e.g. v1 -> v2 to force a clean rebuild and repopulate caches)'
+        required: false
+        default: 'v1'
+        type: string
 
 permissions:
   contents: read
@@ -46,6 +51,82 @@ jobs:
           path: uefi-tb128fu
           submodules: false
           persist-credentials: false
+      - name: Record UEFI revision
+        id: uefi-rev
+        run: echo "sha=$(git -C uefi-tb128fu rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Layered incremental caches (zero private keys/firmware/secrets ever cached).
+      - name: Cache fetched sources and small IPSW files
+        id: cache-feeds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/feeds
+            out/ipsw/21H461
+            !out/ipsw/21H461/*.dmg
+            !out/ipsw/21H461/*.dmg.partial
+          key: tb128fu-${{ inputs.cache_version }}-feeds-${{ hashFiles('feeds.toml', 'components.toml') }}
+          restore-keys: |
+            tb128fu-${{ inputs.cache_version }}-feeds-
+      - name: Cache owner-root policies and Apple trust bundle
+        id: cache-rootprep
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/tb128fu/tree/build/verified-root-os
+            out/tb128fu/tree/build/verified-root-systemos
+            out/tb128fu/tree/build/original-static-system-trust
+          key: tb128fu-${{ inputs.cache_version }}-rootprep-${{ hashFiles('.github/inputs/tb128fu-owner-state.tar.gz.enc', 'scripts/tb128fu_prepare_root.py', 'scripts/build-owner-os-policy.py', 'scripts/build-owner-systemos-policy.py', 'scripts/bundle-ipsw-trust.py') }}
+      - name: Cache bootstrap prelink candidate
+        id: cache-bootstrap
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.macho
+            out/qemu/tree/build/xnu-prelink/native-owner-mobile-graphics-candidate.json
+          key: tb128fu-${{ inputs.cache_version }}-bootstrap-${{ hashFiles('patches/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'device/configs/bootstrap_defconfig', 'kits/XnuPrelink/**') }}
+      - name: Cache XNU incremental build objects
+        id: cache-xnuobj
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/tb128fu/tree/.cache/xnu-work
+            out/tb128fu/tree/.cache/fakeroot
+            out/tb128fu/tree/.cache/sources
+            out/tb128fu/tree/build/xnu
+            out/tb128fu/tree/build/availability
+            !out/tb128fu/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.*
+            !out/tb128fu/tree/build/xnu/ios-sym
+            !out/tb128fu/tree/build/xnu/ios-dst
+          key: tb128fu-${{ inputs.cache_version }}-xnuobj-${{ hashFiles('patches/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'device/configs/tb128fu_defconfig') }}
+      - name: Cache Turnip and Adreno Metal plugin
+        id: cache-gpu
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/tb128fu/tree/build/adreno-metal-plugin/NativeAdrenoMetal.bundle
+            out/tb128fu/tree/build/adreno-metal-plugin/adrenoprobed
+            out/tb128fu/tree/build/adreno-metal-plugin/org.blu-sharky.adrenoprobed.plist
+            out/tb128fu/tree/build/adreno-metal-plugin/com.apple.iomfb_fdr_loader.plist
+            out/tb128fu/tree/build/adreno-metal-plugin/com.apple.bluetoothd.plist
+            out/tb128fu/tree/build/adreno-metal-plugin/trust.json
+          key: tb128fu-${{ inputs.cache_version }}-gpu-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-turnip-darwin.py', 'scripts/build-adreno-metal-plugin.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/gen-turnip-smoke-shaders.py', 'scripts/data/adreno-compiler-inputs.json', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/**', 'drivers/Adreno740/**', 'kits/AdrenoPM4/**', 'patches/mesa/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
+      - name: Cache UEFI firmware volume
+        id: cache-uefi
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: uefi-tb128fu/Build/tb128fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+          key: tb128fu-${{ inputs.cache_version }}-uefi-${{ steps.uefi-rev.outputs.sha }}-${{ hashFiles('package/**', 'drivers/DarwinBoot/**', 'feeds.toml', 'components.toml') }}
+
+      - name: Show cache status
+        run: |
+          echo "feeds=${{ steps.cache-feeds.outputs.cache-hit }}"
+          echo "rootprep=${{ steps.cache-rootprep.outputs.cache-hit }}"
+          echo "bootstrap=${{ steps.cache-bootstrap.outputs.cache-hit }}"
+          echo "xnuobj=${{ steps.cache-xnuobj.outputs.cache-hit }}"
+          echo "gpu=${{ steps.cache-gpu.outputs.cache-hit }}"
+          echo "uefi=${{ steps.cache-uefi.outputs.cache-hit }}"
+
       - name: Select Xcode
         run: |
           set -euo pipefail
@@ -56,7 +137,13 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$dir/Contents/Developer/usr/bin/xcodebuild" -version
       - name: Install host tools
-        run: brew install llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3 glslang shaderc vulkan-headers spirv-tools uv
+        run: |
+          set -euo pipefail
+          pkgs=(llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3)
+          if [ "${{ steps.cache-gpu.outputs.cache-hit }}" != "true" ]; then
+            pkgs+=(glslang shaderc vulkan-headers spirv-tools uv)
+          fi
+          brew install "${pkgs[@]}"
       - name: Restore the encrypted device firmware
         env:
           ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
@@ -79,7 +166,11 @@ jobs:
         run: |
           set -euo pipefail
           ./unixnu fetch -D device
-          ./unixnu ipsw fetch OS "Cryptex1,SystemOS"
+          if [ "${{ steps.cache-rootprep.outputs.cache-hit }}" != "true" ]; then
+            ./unixnu ipsw fetch OS "Cryptex1,SystemOS"
+          else
+            echo "rootprep cache hit: skipping 8.5 GB OS/SystemOS DMG download"
+          fi
           ./unixnu ipsw fetch
       - name: Assemble the build tree
         run: ./unixnu tree -D device
@@ -97,6 +188,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/tb128fu-owner-state.tar.gz" -C "$GITHUB_WORKSPACE/out/tb128fu/tree"
           ls -l out/tb128fu/tree/build/verified-root-host/keys/owner.pem out/tb128fu/tree/build/owner-data/data.dbr
       - name: Build the bootstrap prelink candidate
+        if: steps.cache-bootstrap.outputs.cache-hit != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -111,7 +203,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p device/.cache/firmware/target-volumes
-          cp out/ipsw/21H461/044-76040-038.dmg out/ipsw/21H461/044-76034-038.dmg device/.cache/firmware/target-volumes/
+          if [ "${{ steps.cache-rootprep.outputs.cache-hit }}" != "true" ]; then
+            cp out/ipsw/21H461/044-76040-038.dmg out/ipsw/21H461/044-76034-038.dmg device/.cache/firmware/target-volumes/
+          fi
           cd out/tb128fu/tree
           python3 scripts/tb128fu_prepare_root.py \
             --device "$GITHUB_WORKSPACE/device" \
@@ -129,29 +223,38 @@ jobs:
           ./unixnu build kernel -D device
           ls -l out/tb128fu/kernel/kernel.macho
       - name: Install the GPU user space build tools
+        if: steps.cache-gpu.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v rustup >/dev/null || { echo "::error::rustup is required"; exit 1; }
           TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/setup-gpu-userspace-tools.sh
       - name: Fetch the GPU user space sources
+        if: steps.cache-gpu.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/tb128fu_fetch_gpu_sources.py
       - name: Build Turnip (Mesa freedreno, Darwin kernel backend)
+        if: steps.cache-gpu.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/build-turnip-darwin.py --target ios
-      - name: Build the Metal plugin and the GPU addon
+      - name: Build the Metal plugin
+        if: steps.cache-gpu.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
           python3 scripts/build-adreno-metal-plugin.py --no-replay
+      - name: Build Audio HAL, owner trust bundle and GPU addon
+        run: |
+          set -euo pipefail
+          cd out/tb128fu/tree
           python3 "$GITHUB_WORKSPACE/device/scripts/build-tb128fu-audio-hal.py" build/tb128fu-audio-hal
           python3 scripts/make-owner-trust-bundle.py
           mkdir -p build/gpu-addon
+          rm -f build/gpu-addon/ngpu.addon
           python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences --audio-hal build/tb128fu-audio-hal build/gpu-addon/ngpu.addon
           cat build/adreno-metal-plugin/trust.json build/tb128fu-audio-hal/trust.json
       - name: Build the payload
@@ -167,6 +270,7 @@ jobs:
             --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
           cat out/tb128fu/payload/payload.json
       - name: Build the firmware
+        if: steps.cache-uefi.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export UNIXNU_UEFI="$GITHUB_WORKSPACE/uefi-tb128fu"
@@ -238,3 +342,9 @@ jobs:
           path: ${{ runner.temp }}/logs/*
           if-no-files-found: warn
           retention-days: 7
+      - name: Prune transient binaries before cache save
+        run: |
+          set -euo pipefail
+          rm -f out/tb128fu/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.*
+          rm -rf out/tb128fu/tree/build/xnu/ios-sym out/tb128fu/tree/build/xnu/ios-dst
+          rm -f out/ipsw/21H461/*.dmg out/ipsw/21H461/*.dmg.partial

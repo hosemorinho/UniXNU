@@ -19,46 +19,56 @@ audit_path = ROOT / 'build/storage-abi/interface-audit.json'
 audit_path.parent.mkdir(parents=True, exist_ok=True)
 if not audit_path.is_file():
     shutil.copyfile(ROOT / 'scripts/data/tb128fu-storage-interface-audit.json', audit_path)
+need_os = not (ROOT / 'build/verified-root-os/verification.json').is_file()
+need_sys = not (ROOT / 'build/verified-root-systemos/verification.json').is_file()
+seed = args.seed_out
+need_seed = not (args.reuse_seed and seed.is_file())
+trust = ROOT / 'build/original-static-system-trust/original-static-system.bundle'
+need_trust = not trust.is_file()
+
 volumes = ROOT / '.cache/firmware/target-volumes'
 volumes.mkdir(parents=True, exist_ok=True)
 ipsw_cache = args.ipsw_cache.resolve()
-for name in ('044-76040-038.dmg', '044-76034-038.dmg'):
-    src, dst = ipsw_cache / name, volumes / name
-    if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
-        shutil.copyfile(src, dst)
-openssl_prefix = args.openssl_prefix
-if openssl_prefix is None:
-    openssl_prefix = Path(subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip())
-host = ROOT / 'build/verified-root-host'
-if not (host / 'keys/owner.pem').is_file() or not (host / 'verified-root.dylib').is_file():
-    subprocess.run([sys.executable, str(ROOT / 'kits/VerifiedRoot/tests/check.py'), '--output', str(host),
-                    '--openssl-prefix', str(openssl_prefix)], cwd=ROOT, check=True)
-mount = volumes / 'os-mount'
-mount.mkdir(parents=True, exist_ok=True)
-dmg = volumes / '044-76040-038.dmg'
-attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify',
-                                                   '-noautofsck', '-mountpoint', str(mount), '-plist', str(dmg)]))
-whole = next(e['dev-entry'] for e in attached['system-entities'] if e.get('content-hint') == 'GUID_partition_scheme')
-try:
-    if not (ROOT / 'build/verified-root-os/verification.json').is_file():
-        subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-os-policy.py')], cwd=ROOT, check=True)
-    seed = args.seed_out
-    seed.parent.mkdir(parents=True, exist_ok=True)
-    if args.reuse_seed and seed.is_file():
-        print(f'keeping the existing Data seed {seed} (the APFS installation/UUID and the tablet userdata stay valid)')
-    else:
-        seed.unlink(missing_ok=True)
-        subprocess.run([sys.executable, str(ROOT / 'scripts/make-data-seed.py'), str(mount), str(seed),
-                        '--gib', '8', '--build', '21H461', '--skip-setup'], cwd=ROOT, check=True)
-finally:
-    subprocess.run(['hdiutil', 'detach', whole], check=False)
-if not (ROOT / 'build/verified-root-systemos/verification.json').is_file():
+if need_os or need_sys or need_seed:
+    for name in ('044-76040-038.dmg', '044-76034-038.dmg'):
+        src, dst = ipsw_cache / name, volumes / name
+        if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+            shutil.copyfile(src, dst)
+if need_os or need_sys:
+    openssl_prefix = args.openssl_prefix
+    if openssl_prefix is None:
+        openssl_prefix = Path(subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip())
+    host = ROOT / 'build/verified-root-host'
+    if not (host / 'keys/owner.pem').is_file() or not (host / 'verified-root.dylib').is_file():
+        subprocess.run([sys.executable, str(ROOT / 'kits/VerifiedRoot/tests/check.py'), '--output', str(host),
+                        '--openssl-prefix', str(openssl_prefix)], cwd=ROOT, check=True)
+if need_os or need_seed:
+    mount = volumes / 'os-mount'
+    mount.mkdir(parents=True, exist_ok=True)
+    dmg = volumes / '044-76040-038.dmg'
+    attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify',
+                                                       '-noautofsck', '-mountpoint', str(mount), '-plist', str(dmg)]))
+    whole = next(e['dev-entry'] for e in attached['system-entities'] if e.get('content-hint') == 'GUID_partition_scheme')
+    try:
+        if need_os:
+            subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-os-policy.py')], cwd=ROOT, check=True)
+        seed.parent.mkdir(parents=True, exist_ok=True)
+        if not need_seed:
+            print(f'keeping the existing Data seed {seed} (the APFS installation/UUID and the tablet userdata stay valid)')
+        else:
+            seed.unlink(missing_ok=True)
+            subprocess.run([sys.executable, str(ROOT / 'scripts/make-data-seed.py'), str(mount), str(seed),
+                            '--gib', '8', '--build', '21H461', '--skip-setup'], cwd=ROOT, check=True)
+    finally:
+        subprocess.run(['hdiutil', 'detach', whole], check=False)
+else:
+    print(f'reusing cached OS policy and existing Data seed {seed} (skipping DMG attach)')
+if need_sys:
     subprocess.run([sys.executable, str(ROOT / 'scripts/build-owner-systemos-policy.py')], cwd=ROOT, check=True)
 _libsa_exports = ROOT / 'build/xnu/ios-obj/EXPORT_HDRS/libsa'
 if not _libsa_exports.is_dir():
     _libsa_exports.mkdir(parents=True, exist_ok=True)
-trust = ROOT / 'build/original-static-system-trust/original-static-system.bundle'
-if not trust.is_file():
+if need_trust:
     trust.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([sys.executable, str(ROOT / 'scripts/bundle-ipsw-trust.py'), str(trust),
                     str(ipsw_cache / '044-76040-038.dmg.trustcache'),
