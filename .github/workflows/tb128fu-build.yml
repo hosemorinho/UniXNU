@@ -98,9 +98,9 @@ jobs:
             !out/tb128fu/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.*
             !out/tb128fu/tree/build/xnu/ios-sym
             !out/tb128fu/tree/build/xnu/ios-dst
-          key: tb128fu-${{ inputs.cache_version }}-xnuobj-${{ hashFiles('patches/xnu/**', 'patches/libpthread/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'device/configs/tb128fu_defconfig') }}
+          key: tb128fu-${{ inputs.cache_version }}-xnuobj${{ runner.arch == 'X64' && '-x64' || '' }}-${{ hashFiles('patches/xnu/**', 'patches/libpthread/**', 'components.toml', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'device/configs/tb128fu_defconfig') }}
           restore-keys: |
-            tb128fu-${{ inputs.cache_version }}-xnuobj-
+            tb128fu-${{ inputs.cache_version }}-xnuobj${{ runner.arch == 'X64' && '-x64' || '' }}-
       - name: Cache Turnip (Mesa freedreno)
         id: cache-turnip
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -131,8 +131,17 @@ jobs:
             out/tb128fu/tree/build/prime-list.txt
           key: tb128fu-${{ inputs.cache_version }}-osassets-${{ hashFiles('scripts/make-wallpaper-overlay.py', 'scripts/make-gpu-addon.py') }}
 
+      - name: Cache Intel host tools (conda-forge + mtools)
+        id: cache-intel-tools
+        if: runner.arch == 'X64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/intel-tools
+          key: tb128fu-${{ inputs.cache_version }}-intel-tools-v1
+
       - name: Show cache status
         run: |
+          echo "arch=${{ runner.arch }}"
           echo "feeds=${{ steps.cache-feeds.outputs.cache-hit }}"
           echo "rootprep=${{ steps.cache-rootprep.outputs.cache-hit }}"
           echo "bootstrap=${{ steps.cache-bootstrap.outputs.cache-hit }}"
@@ -141,6 +150,7 @@ jobs:
           echo "bridge=${{ steps.cache-metal-bridge.outputs.cache-hit }}"
           echo "uefi=${{ steps.cache-uefi.outputs.cache-hit }}"
           echo "os_assets=${{ steps.cache-os-assets.outputs.cache-hit }}"
+          echo "intel_tools=${{ steps.cache-intel-tools.outputs.cache-hit }}"
 
       - name: Select Xcode
         run: |
@@ -154,11 +164,45 @@ jobs:
       - name: Install host tools
         run: |
           set -euo pipefail
-          pkgs=(llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3 shaderc spirv-tools)
-          if [ "${{ steps.cache-turnip.outputs.cache-hit }}" != "true" ] || [ "${{ steps.cache-metal-bridge.outputs.cache-hit }}" != "true" ]; then
-            pkgs+=(glslang vulkan-headers uv)
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            # Homebrew dropped macOS x86_64 bottles (so `brew install llvm` compiles LLVM from source).
+            # Reuse preinstalled llvm@20 + openssl@3/cmake/ninja/pkgconf/zstd, and fetch precompiled
+            # conda-forge osx-64 binaries for shaderc/spirv-tools/dtc/unifdef/bison/lld (+ tiny mtools).
+            llvm_pre="$(brew --prefix llvm@20 2>/dev/null || brew --prefix llvm@18 2>/dev/null || true)"
+            [ -d "$llvm_pre/bin" ] || { echo "::error::no preinstalled Homebrew llvm@20/llvm@18"; exit 1; }
+            if [ ! -e /usr/local/opt/llvm ]; then
+              ln -s "$llvm_pre" /usr/local/opt/llvm
+            fi
+            mkdir -p "$HOME/intel-llvm-bin"
+            for t in llvm-nm llvm-objcopy llvm-objdump llvm-size llvm-readelf llvm-lib llvm-rc llvm-ar llvm-as; do
+              [ -x "$llvm_pre/bin/$t" ] && ln -sf "$llvm_pre/bin/$t" "$HOME/intel-llvm-bin/$t"
+            done
+            if [ ! -x "$HOME/intel-tools/bin/glslc" ] || [ ! -x "$HOME/intel-tools/bin/mformat" ]; then
+              mkdir -p "$RUNNER_TEMP/mm"
+              curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP/mm" bin/micromamba
+              "$RUNNER_TEMP/mm/bin/micromamba" create -y -p "$HOME/intel-tools" -c conda-forge --override-channels \
+                shaderc spirv-tools dtc unifdef bison lld
+              rm -f "$HOME/intel-tools/bin/clang"* "$HOME/intel-tools/bin/python"* "$HOME/intel-tools/bin/ld"
+              brew install mtools
+              cp -a "$(brew --prefix mtools)/bin/." "$HOME/intel-tools/bin/"
+            fi
+            if [ ! -e /usr/local/opt/lld ]; then
+              ln -s "$HOME/intel-tools" /usr/local/opt/lld
+            fi
+            echo "$HOME/intel-llvm-bin" >> "$GITHUB_PATH"
+            echo "$HOME/intel-tools/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/intel-tools/bin:$HOME/intel-llvm-bin:$PATH"
+            for bin in llvm-nm llvm-objcopy ld.lld glslc spirv-val dtc fdtget fdtput unifdef bison mformat mcopy cmake ninja zstd; do
+              command -v "$bin" >/dev/null || { echo "::error::missing tool $bin"; exit 1; }
+            done
+            "$(brew --prefix openssl@3)/bin/openssl" version
+          else
+            pkgs=(llvm lld mtools dtc cmake ninja pkgconf bison unifdef zstd openssl@3 shaderc spirv-tools)
+            if [ "${{ steps.cache-turnip.outputs.cache-hit }}" != "true" ] || [ "${{ steps.cache-metal-bridge.outputs.cache-hit }}" != "true" ]; then
+              pkgs+=(glslang vulkan-headers uv)
+            fi
+            brew install "${pkgs[@]}"
           fi
-          brew install "${pkgs[@]}"
       - name: Restore the encrypted device firmware
         env:
           ARTIFACT_KEY: ${{ secrets.TB128FU_ARTIFACT_KEY }}
