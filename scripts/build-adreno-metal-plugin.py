@@ -301,7 +301,7 @@ old_comp1 = (
 new_comp1 = (
     ' std::string compErr;\n'
     ' NmbComputePipeline *handle=runOnLargeStack<NmbComputePipeline *>([&]{return nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);},&compErr);gTimePipeline.add(pipelineBegan);\n'
-    ' if(!handle){NSString *m=[NSString stringWithFormat:@"compute pipeline: %s",compErr.empty()?nmb_last_error():compErr.c_str()];if(error)*error=nbError(m);noteProblem(m);return nil;}'
+    ' if(!handle){NSString *m=[NSString stringWithFormat:@"cp(%@): %s",function.name?:@"?",compErr.empty()?nmb_last_error():compErr.c_str()];if(error)*error=nbError(m);noteProblem(m);return nil;}'
 )
 if old_comp1 not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: compute pipeline 1 anchor not found in NativeBridgeMetalFrontend.mm')
@@ -313,7 +313,7 @@ old_comp2 = (
 new_comp2 = (
     ' std::string compErr;\n'
     ' NmbComputePipeline *handle=runOnLargeStack<NmbComputePipeline *>([&]{return nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);},&compErr);gTimePipeline.add(pipelineBegan);\n'
-    ' if(!handle){NSString *m=[NSString stringWithFormat:@"compute pipeline: %s",compErr.empty()?nmb_last_error():compErr.c_str()];if(error)*error=nbError(m);noteProblem(m);return nil;}'
+    ' if(!handle){NSString *m=[NSString stringWithFormat:@"cp(%@): %s",d.computeFunction.name?:@"?",compErr.empty()?nmb_last_error():compErr.c_str()];if(error)*error=nbError(m);noteProblem(m);return nil;}'
 )
 if old_comp2 not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: compute pipeline 2 anchor not found in NativeBridgeMetalFrontend.mm')
@@ -426,10 +426,30 @@ if old_family_gate not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: family gate anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_family_gate, new_family_gate, 1)
 old_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"]) {'
-new_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"] && ![what hasPrefix:@"native-metal: base limits"]) {'
+new_first_prob = ' if([what hasPrefix:@"native-metal: no device answer"] || [what hasPrefix:@"native-metal: base limits"]){gProblems--;return;}\n if(!gFirstProblem[0]) {'
 if old_first_prob not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: gFirstProblem anchor not found')
 frontend_src = frontend_src.replace(old_first_prob, new_first_prob, 1)
+old_trace_start = 'static void traceStartWriter() {\n bool expected=false;'
+new_trace_start = 'static void traceStartWriter() {\n if(!getprogname() || strcmp(getprogname(),"backboardd")!=0)return;\n bool expected=false;'
+if old_trace_start not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: traceStartWriter anchor not found')
+frontend_src = frontend_src.replace(old_trace_start, new_trace_start, 1)
+old_render_ret = ' return [self encoder:[NBRenderEncoder new] handle:encoder what:@"renderCommandEncoder"];'
+new_render_ret = (
+    ' NSString *rwhat=@"renderCommandEncoder";\n'
+    ' if(!encoder && !self.committed){\n'
+    '  MTLRenderPassColorAttachmentDescriptor *c0=d.colorAttachments[0];\n'
+    '  id<MTLTexture> t0=c0.texture,dt=d.depthAttachment.texture,st=d.stencilAttachment.texture;\n'
+    '  rwhat=[NSString stringWithFormat:@"R%u/%u/%x/%u/%u/%u/%d/%u/%u",\n'
+    '   (unsigned)t0.pixelFormat,(unsigned)t0.sampleCount,(unsigned)t0.usage,(unsigned)t0.storageMode,\n'
+    '   (unsigned)c0.loadAction,(unsigned)c0.storeAction,c0.resolveTexture!=nil,(unsigned)dt.pixelFormat,(unsigned)st.pixelFormat];\n'
+    ' }\n'
+    ' return [self encoder:[NBRenderEncoder new] handle:encoder what:rwhat];'
+)
+if old_render_ret not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: renderCommandEncoder return anchor not found')
+frontend_src = frontend_src.replace(old_render_ret, new_render_ret, 1)
 old_brief = (
     ' const int n=snprintf(out,size,"t%llu p%llu/%llu/%llu v%llu/%llu c%llu/%llu l%llu/%llu f%llu/%llu",\n'
     '  gJournalBegan?(unsigned long long)((nowUs()-gJournalBegan)/1000000):0ULL,(unsigned long long)gTimePipeline.count.load(),\n'
@@ -439,17 +459,35 @@ old_brief = (
 )
 new_brief = (
     ' const uint64_t probs=gProblems.load();\n'
-    ' int n=snprintf(out,size,"t%llu p%llu/%llu/%llu c%llu/%llu l%llu/%llu f%llu/%llu e%llu",\n'
-    '  gJournalBegan?(unsigned long long)((nowUs()-gJournalBegan)/1000000):0ULL,(unsigned long long)gTimePipeline.count.load(),\n'
-    '  ms(gTimePipeline.total.load()),ms(gTimePipeline.slowest.load()),(unsigned long long)work[7],\n'
-    '  (unsigned long long)work[8],(unsigned long long)gTimeLibrary.count.load(),ms(gTimeLibrary.total.load()),\n'
-    '  (unsigned long long)gTimeFunction.count.load(),ms(gTimeFunction.total.load()),(unsigned long long)probs);\n'
-    ' if(probs && n>0 && (size_t)n+4<size){\n'
+    ' int n=0;\n'
+    ' if(probs){\n'
     '  std::lock_guard<std::mutex> lock(gProblemLock);\n'
     '  const char *fp=strncmp(gFirstProblem,"native-metal: ",14)?gFirstProblem:gFirstProblem+14;\n'
     '  if(!strncmp(fp,"command buffer refused: ",24))fp+=24;\n'
-    '  if(!strncmp(fp,"renderCommandEncoder: render encoder: ",38))fp+=38;\n'
-    '  if(fp[0]){int m=snprintf(out+n,size-(size_t)n," %.24s",fp);if(m>0)n+=m;}\n'
+    '  char compact[160]={};size_t ci=0;\n'
+    '  for(const char *s=fp;*s && ci+1<sizeof compact;){\n'
+    '   if(!strncmp(s,"render encoder: ",16)){s+=16;continue;}\n'
+    '   if(!strncmp(s,"Unsupported(Unsupported { ",26)){s+=26;continue;}\n'
+    '   if(!strncmp(s,"feature: ",9)){s+=9;continue;}\n'
+    '   if(!strncmp(s,"needs: ",7)){s+=7;continue;}\n'
+    '   if(!strncmp(s,"Capability::",12)){s+=12;continue;}\n'
+    '   if(!strncmp(s,"Format { ",9)){s+=9;continue;}\n'
+    '   if(!strncmp(s,"format: ",8)){s+=8;continue;}\n'
+    '   if(!strncmp(s,"usage: ",7)){s+=7;continue;}\n'
+    '   if(!strncmp(s,"ColorAttachment",15)){compact[ci++]=\'C\';if(ci+1<sizeof compact)compact[ci++]=\'A\';s+=15;continue;}\n'
+    '   if(!strncmp(s,"DepthStencilAttachment",22)){compact[ci++]=\'D\';if(ci+1<sizeof compact)compact[ci++]=\'S\';s+=22;continue;}\n'
+    '   if(!strncmp(s,"NotImplemented",14)){compact[ci++]=\'N\';if(ci+1<sizeof compact)compact[ci++]=\'I\';s+=14;continue;}\n'
+    '   if(!strncmp(s," } })",5)){s+=5;continue;}\n'
+    '   if(!strncmp(s," })",3)){s+=3;continue;}\n'
+    '   compact[ci++]=*s++;\n'
+    '  }\n'
+    '  n=snprintf(out,size,"e%llu/%llu %s",(unsigned long long)work[8],(unsigned long long)probs,compact);\n'
+    ' }else{\n'
+    '  n=snprintf(out,size,"t%llu p%llu/%llu/%llu c%llu/%llu l%llu/%llu f%llu/%llu",\n'
+    '   gJournalBegan?(unsigned long long)((nowUs()-gJournalBegan)/1000000):0ULL,(unsigned long long)gTimePipeline.count.load(),\n'
+    '   ms(gTimePipeline.total.load()),ms(gTimePipeline.slowest.load()),(unsigned long long)work[7],\n'
+    '   (unsigned long long)work[8],(unsigned long long)gTimeLibrary.count.load(),ms(gTimeLibrary.total.load()),\n'
+    '   (unsigned long long)gTimeFunction.count.load(),ms(gTimeFunction.total.load()));\n'
     ' }'
 )
 if old_brief not in frontend_src:
