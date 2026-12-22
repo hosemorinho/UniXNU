@@ -445,7 +445,7 @@ if old_family_gate not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: family gate anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_family_gate, new_family_gate, 1)
 old_first_prob = ' if(!gFirstProblem[0] && ![what hasPrefix:@"native-metal: no device answer"]) {'
-new_first_prob = ' if([what hasPrefix:@"native-metal: no device answer"] || [what hasPrefix:@"native-metal: base limits"]){gProblems--;return;}\n if(!gFirstProblem[0]) {'
+new_first_prob = ' if([what hasPrefix:@"native-metal: no device answer"] || [what hasPrefix:@"native-metal: base limits"] || [what containsString:@"BinaryArchive("]){gProblems--;return;}\n if(!gFirstProblem[0]) {'
 if old_first_prob not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: gFirstProblem anchor not found')
 frontend_src = frontend_src.replace(old_first_prob, new_first_prob, 1)
