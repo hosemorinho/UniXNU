@@ -253,11 +253,30 @@ new_lib_fn = (
     '- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {\n'
     ' (void)pipelineLibrary;\n'
     ' [self newFunctionWithName:name constantValues:values completionHandler:handler];\n'
-    '}'
+    '}\n'
+    '- (NSArray<NSString *> *)externFunctionNames {\n'
+    ' NSMutableArray *names=[NSMutableArray array];\n'
+    ' for(uint32_t i=0,n=nmb_library_extern_function_count(_handle);i<n;i++) {\n'
+    '  char name[256];nmb_library_extern_function_name(_handle,i,name,sizeof name);[names addObject:[NSString stringWithUTF8String:name]];\n'
+    ' }\n'
+    ' return names;\n'
+    '}\n'
+    '- (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {return [self newFunctionWithName:name];}'
 )
 if old_lib_fn not in frontend_src:
     raise SystemExit('build-adreno-metal-plugin.py: NBLibrary newFunctionWithName anchor not found in NativeBridgeMetalFrontend.mm')
 frontend_src = frontend_src.replace(old_lib_fn, new_lib_fn, 1)
+old_nblib_impl = '@implementation NBLibrary'
+new_nblib_impl = (
+    'extern "C" {\n'
+    'uint32_t nmb_library_extern_function_count(const NmbLibrary *);\n'
+    'size_t nmb_library_extern_function_name(const NmbLibrary *, uint32_t index, char *out, size_t size);\n'
+    '}\n'
+    '@implementation NBLibrary'
+)
+if old_nblib_impl not in frontend_src:
+    raise SystemExit('build-adreno-metal-plugin.py: @implementation NBLibrary anchor not found')
+frontend_src = frontend_src.replace(old_nblib_impl, new_nblib_impl, 1)
 old_dev_decl = '@interface NBDeviceMethods : NSObject\n@end\n@implementation NBDeviceMethods'
 new_dev_decl = '@interface NBDeviceMethods : NSObject\n@end\nstatic void fillBaseLimits(id device);\n@implementation NBDeviceMethods'
 if old_dev_decl not in frontend_src:

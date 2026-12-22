@@ -34,6 +34,9 @@ PATCHES = [PATCH_DIR / name for name in [
     '0015-two-plane-shadow-as-memory-lies.patch', '0016-tile-stores-within-rows.patch']]
 # A module's own patches beyond the recorded ones (a device fork of AdrenoMetal carries them) follow in name order.
 PATCHES += sorted(p for p in PATCH_DIR.glob('*.patch') if p not in PATCHES)
+EXTRA_PATCH_DIR = ROOT / 'scripts/data/m2v-patches'
+if EXTRA_PATCH_DIR.is_dir():
+    PATCHES += sorted(p for p in EXTRA_PATCH_DIR.glob('*.patch') if p not in PATCHES)
 
 
 def git_tree(*steps):
@@ -84,10 +87,49 @@ air = out / 'runtime_examples.air'
 subprocess.run([llvm_as, '-o', air, SOURCE / 'crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll'], check=True)
 fc_air = out / 'function_constant.air'
 subprocess.run([llvm_as, '-o', fc_air, SOURCE / 'crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll'], check=True)
+src_dir = out / 'src'
+src_dir.mkdir(parents=True, exist_ok=True)
+bridge_dir = ROOT / 'drivers/AdrenoMetal/bridge'
+shutil.copyfile(bridge_dir / 'NativeMetalBridge.rs', src_dir / 'NativeMetalBridge.rs')
+obj_rs = (bridge_dir / 'NativeMetalObjects.rs').read_text()
+obj_repls = [
+    ('pub struct NmbLibrary(Library, Vec<String>);',
+     'pub struct NmbLibrary(Library, Vec<String>, Vec<String>);'),
+    ('        let names = library.function_names();\n        Ok(boxed(NmbLibrary(library, names)))',
+     '        let names = library.function_names();\n        let extern_names = library.extern_function_names();\n        Ok(boxed(NmbLibrary(library, names, extern_names)))'),
+    ('pub extern "C" fn nmb_library_function_name(library: *const NmbLibrary, index: u32, out: *mut c_char, size: usize) -> usize {\n'
+     '    guard(0, || {\n'
+     '        let names = &get(library)?.1;\n'
+     '        Ok(copy_out(names.get(index as usize).ok_or("function index")?, out, size))\n'
+     '    })\n'
+     '}',
+     'pub extern "C" fn nmb_library_function_name(library: *const NmbLibrary, index: u32, out: *mut c_char, size: usize) -> usize {\n'
+     '    guard(0, || {\n'
+     '        let names = &get(library)?.1;\n'
+     '        Ok(copy_out(names.get(index as usize).ok_or("function index")?, out, size))\n'
+     '    })\n'
+     '}\n\n'
+     '#[unsafe(no_mangle)]\n'
+     'pub extern "C" fn nmb_library_extern_function_count(library: *const NmbLibrary) -> u32 {\n'
+     '    guard(0, || Ok(get(library)?.2.len() as u32))\n'
+     '}\n\n'
+     '#[unsafe(no_mangle)]\n'
+     'pub extern "C" fn nmb_library_extern_function_name(library: *const NmbLibrary, index: u32, out: *mut c_char, size: usize) -> usize {\n'
+     '    guard(0, || {\n'
+     '        let names = &get(library)?.2;\n'
+     '        Ok(copy_out(names.get(index as usize).ok_or("extern function index")?, out, size))\n'
+     '    })\n'
+     '}'),
+]
+for old, new in obj_repls:
+    if old not in obj_rs:
+        raise SystemExit('build-adreno-metal-bridge.py: NativeMetalObjects.rs anchor missing: ' + old.splitlines()[0])
+    obj_rs = obj_rs.replace(old, new, 1)
+(src_dir / 'NativeMetalObjects.rs').write_text(obj_rs)
 manifest = out / 'Cargo.toml'
 manifest.write_text('\n'.join([
     '[package]', 'name = "adreno-metal-bridge"', 'version = "0.1.0"', 'edition = "2024"', 'rust-version = "1.98"', '[workspace]',
-    '[lib]', 'crate-type = ["staticlib"]', 'path = ' + json.dumps(str(ROOT / 'drivers/AdrenoMetal/bridge/NativeMetalBridge.rs')),
+    '[lib]', 'crate-type = ["staticlib"]', 'path = ' + json.dumps(str(src_dir / 'NativeMetalBridge.rs')),
     '[dependencies]',
     'metal2vulkan = { path = ' + json.dumps(str(SOURCE / 'crates/metal2vulkan')) + ', features = ["ash"] }',
     'metal2vulkan-runtime = { path = ' + json.dumps(str(SOURCE / 'crates/metal2vulkan-runtime')) + ' }',

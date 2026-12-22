@@ -115,7 +115,7 @@ jobs:
         with:
           path: |
             out/tb128fu/tree/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a
-          key: tb128fu-${{ inputs.cache_version }}-bridge-fatlto-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/data/gpu-metal-vulkan-inputs.json', 'drivers/AdrenoMetal/bridge/**', 'device/drivers/AdrenoMetal/bridge/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
+          key: tb128fu-${{ inputs.cache_version }}-bridge-fatlto-${{ hashFiles('scripts/tb128fu_fetch_gpu_sources.py', 'scripts/build-adreno-metal-bridge.py', 'scripts/data/gpu-metal-vulkan-inputs.json', 'scripts/data/m2v-patches/**', 'drivers/AdrenoMetal/bridge/**', 'device/drivers/AdrenoMetal/bridge/**', 'device/scripts/setup-gpu-userspace-tools.sh') }}
       - name: Cache UEFI firmware volume
         id: cache-uefi
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -137,7 +137,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/intel-tools
-          key: tb128fu-${{ inputs.cache_version }}-intel-tools-v1
+          key: tb128fu-${{ inputs.cache_version }}-intel-tools-v2
+          restore-keys: |
+            tb128fu-${{ inputs.cache_version }}-intel-tools-v1
 
       - name: Show cache status
         run: |
@@ -177,14 +179,21 @@ jobs:
             for t in llvm-nm llvm-objcopy llvm-objdump llvm-size llvm-readelf llvm-lib llvm-rc llvm-ar llvm-as; do
               [ -x "$llvm_pre/bin/$t" ] && ln -sf "$llvm_pre/bin/$t" "$HOME/intel-llvm-bin/$t"
             done
-            if [ ! -x "$HOME/intel-tools/bin/glslc" ] || [ ! -x "$HOME/intel-tools/bin/mformat" ]; then
+            if [ ! -x "$HOME/intel-tools/bin/glslc" ] || [ ! -x "$HOME/intel-tools/bin/mformat" ] || [ ! -x "$HOME/intel-tools/bin/llvm-as" ]; then
               mkdir -p "$RUNNER_TEMP/mm"
               curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP/mm" bin/micromamba
-              "$RUNNER_TEMP/mm/bin/micromamba" create -y -p "$HOME/intel-tools" -c conda-forge --override-channels \
-                shaderc spirv-tools dtc unifdef bison lld
+              if [ ! -x "$HOME/intel-tools/bin/glslc" ]; then
+                "$RUNNER_TEMP/mm/bin/micromamba" create -y -p "$HOME/intel-tools" -c conda-forge --override-channels \
+                  shaderc spirv-tools dtc unifdef bison lld "llvm-tools=22.*"
+              elif [ ! -x "$HOME/intel-tools/bin/llvm-as" ]; then
+                "$RUNNER_TEMP/mm/bin/micromamba" install -y -p "$HOME/intel-tools" -c conda-forge --override-channels \
+                  "llvm-tools=22.*"
+              fi
               rm -f "$HOME/intel-tools/bin/clang"* "$HOME/intel-tools/bin/python"* "$HOME/intel-tools/bin/ld"
-              brew install mtools
-              cp -a "$(brew --prefix mtools)/bin/." "$HOME/intel-tools/bin/"
+              if [ ! -x "$HOME/intel-tools/bin/mformat" ]; then
+                brew install mtools
+                cp -a "$(brew --prefix mtools)/bin/." "$HOME/intel-tools/bin/"
+              fi
             fi
             if [ ! -e /usr/local/opt/lld ]; then
               ln -s "$HOME/intel-tools" /usr/local/opt/lld
@@ -578,13 +587,43 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v rustup >/dev/null || { echo "::error::rustup is required"; exit 1; }
-          TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/setup-gpu-userspace-tools.sh
+          if [ "${{ runner.arch }}" = "X64" ] && [ "${{ steps.cache-turnip.outputs.cache-hit }}" = "true" ]; then
+            if ! rustc +1.98.0 --version >/dev/null 2>&1; then
+              rustup toolchain uninstall 1.98.0 >/dev/null 2>&1 || true
+              rustup toolchain install 1.98.0 --profile minimal
+            fi
+            rustup target add aarch64-apple-ios --toolchain 1.98.0
+            rustc +1.98.0 --version
+            llvm-as --version
+          else
+            TB128FU_TREE="$GITHUB_WORKSPACE/out/tb128fu/tree" bash device/scripts/setup-gpu-userspace-tools.sh
+          fi
       - name: Fetch the GPU user space sources
         if: steps.cache-turnip.outputs.cache-hit != 'true' || steps.cache-metal-bridge.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd out/tb128fu/tree
-          python3 scripts/tb128fu_fetch_gpu_sources.py
+          if [ "${{ steps.cache-turnip.outputs.cache-hit }}" = "true" ]; then
+            python3 - <<'PY'
+          import json, shutil, subprocess
+          from pathlib import Path
+          root = Path.cwd()
+          tr = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          dest = root / '.cache/gpu-reference/metal2vulkan'
+          if (dest / '.git').is_dir() and subprocess.check_output(['git', '-C', str(dest), 'rev-parse', 'HEAD'], text=True).strip() == tr['commit']:
+              print('translator already at', tr['commit'])
+          else:
+              shutil.rmtree(dest, ignore_errors=True)
+              dest.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['git', '-C', str(dest), 'init', '-q'], check=True)
+              subprocess.run(['git', '-C', str(dest), 'remote', 'add', 'origin', tr['repository']], check=True)
+              subprocess.run(['git', '-C', str(dest), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', tr['commit']], check=True)
+              subprocess.run(['git', '-C', str(dest), 'checkout', '-q', 'FETCH_HEAD'], check=True)
+              print('translator fetched:', tr['commit'])
+          PY
+          else
+            python3 scripts/tb128fu_fetch_gpu_sources.py
+          fi
       - name: Build Turnip (Mesa freedreno, Darwin kernel backend)
         if: steps.cache-turnip.outputs.cache-hit != 'true'
         run: |
